@@ -21,6 +21,12 @@ public final class Entry {
         return value == null ? null : value.clone();
     }
 
+    /**
+     * Indicates whether this entry represents a tombstone.
+     * <p>
+     * Note: {@link KVDatabase#scan(byte[], byte[])} and {@link Snapshot#scan(byte[], byte[])}
+     * filter out deleted keys and range tombstones, so live scan results always return {@code false}.
+     */
     public boolean isTombstone() {
         return isTombstone;
     }
