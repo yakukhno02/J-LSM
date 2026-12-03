@@ -119,11 +119,38 @@
                 </dependencies>
                 <configuration>
                     <targetClasses>
-                        <param>io.jlsm.*</param>
+                        <param>io.jlsm.api.*</param>
+                        <param>io.jlsm.internal.*</param>
+                        <param>io.jlsm.mem.*</param>
+                        <param>io.jlsm.wal.*</param>
+                        <param>io.jlsm.manifest.*</param>
+                        <param>io.jlsm.sst.*</param>
+                        <param>io.jlsm.merge.*</param>
+                        <param>io.jlsm.compaction.*</param>
+                        <param>io.jlsm.engine.*</param>
                     </targetClasses>
+                    <excludedClasses>
+                        <param>io.jlsm.cli.*</param>
+                    </excludedClasses>
                     <targetTests>
                         <param>io.jlsm.*</param>
                     </targetTests>
+                    <excludedTestClasses>
+                        <param>io.jlsm.property.*</param>
+                        <param>io.jlsm.engine.MemoryConstraintTest*</param>
+                        <param>io.jlsm.engine.CrashRecoveryKillTest*</param>
+                        <param>io.jlsm.engine.WriteBatchCrashRecoveryTest*</param>
+                        <param>io.jlsm.engine.EngineConcurrencyStressTest*</param>
+                        <param>io.jlsm.engine.DifferentialOracleTest*</param>
+                    </excludedTestClasses>
+                    <argLine>-Xmx512m</argLine>
+                    <threads>6</threads>
+                    <timeoutConstant>2500</timeoutConstant>
+                    <outputFormats>
+                        <param>HTML</param>
+                        <param>XML</param>
+                    </outputFormats>
+                    <mutationThreshold>80</mutationThreshold>
                 </configuration>
             </plugin>
         </plugins>
