@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,7 +35,7 @@ class DefaultWalReaderTest {
         return s.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static final class InMemoryChannelIO implements ChannelIO {
+    private static class InMemoryChannelIO implements ChannelIO {
         private byte[] storage;
         private int size;
         private boolean closed;
@@ -76,7 +77,7 @@ class DefaultWalReaderTest {
         }
 
         @Override
-        public long size() {
+        public long size() throws IOException {
             return size;
         }
 
@@ -94,7 +95,7 @@ class DefaultWalReaderTest {
         }
 
         @Override
-        public void close() {
+        public void close() throws IOException {
             closed = true;
         }
 
@@ -503,6 +504,7 @@ class DefaultWalReaderTest {
                     .hasMessageContaining("Frame CRC mismatch");
         }
     }
+
     @Test
     @DisplayName("openCursor decodes standalone and batch range delete frames")
     void testReadRangeDeleteFrames() throws Exception {
@@ -544,5 +546,197 @@ class DefaultWalReaderTest {
 
             assertThat(cursor.advance()).isFalse();
         }
+    }
+
+    @Test
+    @DisplayName("WAL header validation and channel I/O error branches")
+    void testHeaderValidationAndIoFailures() throws Exception {
+        byte[] validHeader = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 0, DefaultWalWriter.HEADER_SIZE);
+
+        // Unsupported version
+        byte[] badVersion = createValidWalHeader(1L, 99, 0, DefaultWalWriter.HEADER_SIZE);
+        assertThatThrownBy(() -> DefaultWalReader.open(new InMemoryChannelIO(badVersion), TEST_PATH))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Unsupported WAL version");
+
+        // Invalid blockSize
+        byte[] badBlockSize = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 4096, DefaultWalWriter.HEADER_SIZE);
+        assertThatThrownBy(() -> DefaultWalReader.open(new InMemoryChannelIO(badBlockSize), TEST_PATH))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Invalid WAL block size");
+
+        // Invalid headerSize
+        byte[] badHeaderSize = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 0, 64);
+        assertThatThrownBy(() -> DefaultWalReader.open(new InMemoryChannelIO(badHeaderSize), TEST_PATH))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Invalid header size");
+
+        // Unexpected EOF during readFully when size() over-reports
+        ChannelIO eofChannel = new ChannelIO() {
+            @Override
+            public int read(ByteBuffer dst, long position) {
+                return -1;
+            }
+            @Override
+            public int write(ByteBuffer src, long position) {
+                return 0;
+            }
+            @Override
+            public long size() {
+                return 32L;
+            }
+            @Override
+            public void truncate(long size) {}
+            @Override
+            public void force(boolean metaData) {}
+            @Override
+            public void close() {}
+        };
+        assertThatThrownBy(() -> DefaultWalReader.open(eofChannel, TEST_PATH))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO))
+                .hasCauseInstanceOf(IOException.class);
+
+        // IOException during recoverAndTruncateTail, cursor.advance, and reader.close
+        byte[] walWithRecord = concat(validHeader, buildFrame(1L, DefaultWalWriter.TYPE_PUT, 1, 1, bytes("ab")));
+        ChannelIO flakyAfterOpen = new InMemoryChannelIO(walWithRecord) {
+            private boolean failSizeAndClose = false;
+
+            @Override
+            public long size() throws IOException {
+                if (failSizeAndClose) {
+                    throw new IOException("disk read error");
+                }
+                return super.size();
+            }
+
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close error");
+            }
+
+            void enableFailure() {
+                failSizeAndClose = true;
+            }
+        };
+
+        DefaultWalReader reader = DefaultWalReader.open(flakyAfterOpen, TEST_PATH);
+        try {
+            var method = flakyAfterOpen.getClass().getDeclaredMethod("enableFailure");
+            method.setAccessible(true);
+            method.invoke(flakyAfterOpen);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+
+        assertThatThrownBy(reader::recoverAndTruncateTail)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
+
+        try (RecordCursor cursor = reader.openCursor()) {
+            assertThatThrownBy(cursor::advance)
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
+        }
+
+        assertThatThrownBy(reader::close)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
+    }
+
+    @Test
+    @DisplayName("Corrupted frame headers, invalid lengths, malformed batches, and torn frames trigger expected recovery or exceptions")
+    void testCorruptedFramesAndMalformedBatches() throws Exception {
+        byte[] walHeader = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 0, DefaultWalWriter.HEADER_SIZE);
+
+        // 1. Torn single-record payload: recoverAndTruncateTail truncates to 32, cursor throws Incomplete frame
+        byte[] putFrame = buildFrame(1L, DefaultWalWriter.TYPE_PUT, 4, 4, bytes("k123v123"));
+        byte[] tornPutWal = concat(walHeader, Arrays.copyOf(putFrame, 24));
+        InMemoryChannelIO tornRecoverCh = new InMemoryChannelIO(tornPutWal);
+        try (DefaultWalReader r = DefaultWalReader.open(tornRecoverCh, TEST_PATH)) {
+            assertThat(r.recoverAndTruncateTail()).isEqualTo(32L);
+        }
+        try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(tornPutWal), TEST_PATH);
+             RecordCursor c = r.openCursor()) {
+            assertThatThrownBy(c::advance)
+                    .isInstanceOf(CorruptedLogException.class)
+                    .hasMessageContaining("Incomplete frame");
+        }
+
+        // 2. Exactly 21-byte corrupted frame header at EOF -> recoverAndTruncateTail truncates
+        byte[] badHeader21 = buildFrame(1L, (byte) 99, 0, 0, new byte[0]); // exactly 21 bytes
+        InMemoryChannelIO eofBadHeaderCh = new InMemoryChannelIO(concat(walHeader, badHeader21));
+        try (DefaultWalReader r = DefaultWalReader.open(eofBadHeaderCh, TEST_PATH)) {
+            assertThat(r.recoverAndTruncateTail()).isEqualTo(32L);
+        }
+
+        // 3. Mid-file corrupted frames (> 21 bytes remaining) rethrow CorruptedLogException
+        byte[][] midFileCases = new byte[][]{
+                buildFrame(1L, (byte) 99, 0, 0, new byte[]{1}),                                     // unknown record type
+                buildFrame(1L, DefaultWalWriter.TYPE_PUT, -1, 0, new byte[]{1}),                    // negative keyLen
+                buildFrame(1L, DefaultWalWriter.TYPE_PUT, 0, DefaultWalWriter.MAX_KEY_VALUE_TOTAL_BYTES + 1, new byte[]{1}), // length exceeds max
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 0, 0, new byte[]{1}),                   // invalid opCount <= 0
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 4, new byte[]{1, 2, 3, 4}),          // batch payload < 9 bytes
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 9, encodeOp(DefaultWalWriter.TYPE_PUT, -1, 0, new byte[0])), // invalid batch keyLen
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 9, encodeOp((byte) 77, 1, 1, new byte[0])), // unknown batch opType
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 9, encodeOp(DefaultWalWriter.TYPE_PUT, 5, 5, new byte[0])), // batch payload truncated for op
+                buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 12, concat(encodeOp(DefaultWalWriter.TYPE_PUT, 1, 1, bytes("kv")), new byte[]{9})) // unparsed trailing bytes
+        };
+
+        for (byte[] badFrame : midFileCases) {
+            byte[] data = concat(walHeader, badFrame);
+            try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(data), TEST_PATH)) {
+                assertThatThrownBy(r::recoverAndTruncateTail)
+                        .isInstanceOf(CorruptedLogException.class);
+                try (RecordCursor c = r.openCursor()) {
+                    assertThatThrownBy(c::advance)
+                            .isInstanceOf(CorruptedLogException.class);
+                }
+            }
+        }
+    }
+
+    private static byte[] createValidWalHeader(long fileId, int version, int blockSize, int headerSize) {
+        ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+        buf.putInt(DefaultWalWriter.WAL_MAGIC);
+        buf.putInt(version);
+        buf.putLong(fileId);
+        buf.putInt(blockSize);
+        buf.putInt(0);
+        buf.putInt(headerSize);
+        CRC32 crc32 = new CRC32();
+        crc32.update(buf.array(), 0, 28);
+        buf.putInt((int) crc32.getValue());
+        return buf.array();
+    }
+
+    private static byte[] buildFrame(long seq, byte type, int int1, int int2, byte[] body) {
+        int payloadLen = 8 + 1 + 4 + 4 + body.length;
+        ByteBuffer buf = ByteBuffer.allocate(4 + payloadLen).order(ByteOrder.BIG_ENDIAN);
+        buf.position(4);
+        buf.putLong(seq);
+        buf.put(type);
+        buf.putInt(int1);
+        buf.putInt(int2);
+        buf.put(body);
+        CRC32 crc32 = new CRC32();
+        crc32.update(buf.array(), 4, payloadLen);
+        buf.putInt(0, (int) crc32.getValue());
+        return buf.array();
+    }
+
+    private static byte[] encodeOp(byte opType, int keyLen, int valLen, byte[] kvBytes) {
+        ByteBuffer buf = ByteBuffer.allocate(9 + kvBytes.length).order(ByteOrder.BIG_ENDIAN);
+        buf.put(opType);
+        buf.putInt(keyLen);
+        buf.putInt(valLen);
+        buf.put(kvBytes);
+        return buf.array();
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+        byte[] out = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
     }
 }

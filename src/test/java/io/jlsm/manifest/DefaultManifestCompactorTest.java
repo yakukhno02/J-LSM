@@ -37,7 +37,10 @@ class DefaultManifestCompactorTest {
             }
         }
 
-        long uncompactedSize = storageIO.openRead(manifestPath).size();
+        long uncompactedSize;
+        try (ChannelIO readCh = storageIO.openRead(manifestPath)) {
+            uncompactedSize = readCh.size();
+        }
         assertThat(uncompactedSize).isGreaterThan(0L);
 
         // Compact manifest
@@ -101,11 +104,10 @@ class DefaultManifestCompactorTest {
 
     @Test
     @DisplayName("Manifest compactor cleans up temporary file upon store failure")
-    void testFailureCleansUpTempFile(@TempDir Path tempDir) throws Exception {
+    void testFailureCleansUpTempFile(@TempDir Path tempDir) {
         io.jlsm.internal.io.FaultInjectingStorage storage = new io.jlsm.internal.io.FaultInjectingStorage();
         DefaultManifestCompactor compactor = new DefaultManifestCompactor(storage, tempDir);
 
-        Path manifestPath = tempDir.resolve("MANIFEST");
         ManifestSnapshot snapshot = new ManifestSnapshot(
                 1, 2, 100L,
                 List.of(new WalMeta(1, false)),
@@ -122,5 +124,36 @@ class DefaultManifestCompactorTest {
         // The temporary file should have been cleaned up in the catch block
         Path tmpPath = tempDir.resolve("MANIFEST.tmp");
         assertThat(java.nio.file.Files.exists(tmpPath)).isFalse();
+    }
+
+    @Test
+    @DisplayName("Manifest compactor wraps deleteIfExists and createNew I/O failures cleanly")
+    void testDeleteAndCreateIoFailures(@TempDir Path tempDir) throws Exception {
+        StorageIO delegate = new StandardStorageIO();
+        ManifestSnapshot snapshot = new ManifestSnapshot(
+                1, 2, 10L, List.of(new WalMeta(1, false)), List.of());
+
+        // 1. deleteIfExists failure before compaction
+        StorageIO failDeleteStorage = new StorageIO() {
+            @Override public ChannelIO openRead(Path p) throws java.io.IOException { return delegate.openRead(p); }
+            @Override public ChannelIO openReadWrite(Path p) throws java.io.IOException { return delegate.openReadWrite(p); }
+            @Override public ChannelIO createNew(Path p) throws java.io.IOException { return delegate.createNew(p); }
+            @Override public void atomicMove(Path s, Path t) throws java.io.IOException { delegate.atomicMove(s, t); }
+            @Override public void deleteIfExists(Path p) throws java.io.IOException { throw new java.io.IOException("del fail"); }
+            @Override public void syncDirectory(Path d) throws java.io.IOException { delegate.syncDirectory(d); }
+            @Override public io.jlsm.internal.io.LockHandle acquireLock(Path p) throws java.io.IOException { return delegate.acquireLock(p); }
+        };
+        DefaultManifestCompactor delCompactor = new DefaultManifestCompactor(failDeleteStorage, tempDir);
+        assertThatThrownBy(() -> delCompactor.compact(snapshot))
+                .isInstanceOf(io.jlsm.api.StorageException.class)
+                .hasMessageContaining("Failed to delete temporary MANIFEST.tmp");
+
+        // 2. createNew failure via FaultInjectingStorage failOnNthIoCall(2) (after deleteIfExists #1)
+        io.jlsm.internal.io.FaultInjectingStorage faultStorage = new io.jlsm.internal.io.FaultInjectingStorage();
+        faultStorage.failOnNthIoCall(2);
+        DefaultManifestCompactor createCompactor = new DefaultManifestCompactor(faultStorage, tempDir);
+        assertThatThrownBy(() -> createCompactor.compact(snapshot))
+                .isInstanceOf(io.jlsm.api.StorageException.class)
+                .hasMessageContaining("Failed to create MANIFEST.tmp");
     }
 }
