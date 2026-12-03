@@ -59,6 +59,73 @@ class DefaultDiskStorageReaderTest {
     }
 
     @Test
+    @DisplayName("Covers DiskStorageReader default maxSequence overloads")
+    void testDiskStorageReaderDefaultOverloads() throws Exception {
+        ByteKey k = key("a");
+        DiskStorageReader delegate = new DiskStorageReader() {
+            @Override public Optional<InternalRecord> search(List<TableHandle> tables, ByteKey key) {
+                return Optional.of(put("a", "v", 5L));
+            }
+            @Override public RecordCursor scanDisk(List<TableHandle> tables, ByteKey fromKey, ByteKey toKey) {
+                return new RecordCursor() {
+                    @Override public boolean advance() { return false; }
+                    @Override public InternalRecord current() { throw new IllegalStateException(); }
+                    @Override public void close() {}
+                };
+            }
+        };
+        assertThat(delegate.search(List.of(), k, 100L)).isPresent();
+        try (RecordCursor c = delegate.scanDisk(List.of(), k, key("z"), 100L)) {
+            assertThat(c.advance()).isFalse();
+        }
+
+        // Exact sequence boundaries across multiple tables & range tombstones
+        DefaultDiskStorageReader reader = new DefaultDiskStorageReader();
+        io.jlsm.internal.io.StandardStorageIO io = new io.jlsm.internal.io.StandardStorageIO();
+        DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, io);
+
+        io.jlsm.manifest.TableMeta mOld = flusher.build(901L, new ListCursor(List.of(
+                put("k1", "old-v", 10L),
+                put("k2", "old-k2", 12L)
+        )));
+        io.jlsm.manifest.TableMeta mNew = flusher.build(902L, new ListCursor(List.of(
+                InternalRecord.rangeDelete(key("k0"), key("k3"), 15L),
+                put("k1", "new-v", 20L)
+        )));
+
+        try (DefaultTableHandle hOld = DefaultTableHandle.open(io, flusher.sstPath(901L), mOld);
+             DefaultTableHandle hNew = DefaultTableHandle.open(io, flusher.sstPath(902L), mNew)) {
+            List<TableHandle> tables = List.of(hOld, hNew);
+            // minSequence == 15 on hNew -> maxSeq=14 skips hNew completely; maxSeq=15 includes range delete!
+            assertThat(reader.search(tables, key("k1"), 14L)).contains(put("k1", "old-v", 10L));
+            // At maxSeq=19, hNew's k1@20 is filtered, rangeDelete@15 covers k1@10 -> k1 is tombstone/empty?
+            // Wait: k1@10 < rt@15 so range delete covers k1@10! Check search returns empty when shadowed by rt@15:
+            assertThat(reader.search(tables, key("k1"), 15L))
+                    .isPresent()
+                    .hasValueSatisfying(rec -> assertThat(rec.isTombstone()).isTrue());
+            // k2@12 is covered by rt@15, whereas at maxSeq=12 rt@15 is excluded -> visible:
+            assertThat(reader.search(tables, key("k2"), 12L)).contains(put("k2", "old-k2", 12L));
+            assertThat(reader.search(tables, key("k1"), 20L)).contains(put("k1", "new-v", 20L));
+            // Best seq >= hOld.maxSequence (20 >= 12) skips hOld cleanly even when table order is [hNew, hOld]
+            assertThat(reader.search(List.of(hNew, hOld), key("k1"), 20L)).contains(put("k1", "new-v", 20L));
+
+            // scanDisk exact maxSequence boundary: minSeq=15 skipped at maxSeq=14, included at maxSeq=15
+            try (RecordCursor c14 = reader.scanDisk(tables, null, null, 14L)) {
+                assertThat(c14.advance()).isTrue();
+                assertThat(c14.current().key()).isEqualTo(key("k1"));
+                assertThat(c14.advance()).isTrue();
+                assertThat(c14.current().key()).isEqualTo(key("k2"));
+                assertThat(c14.advance()).isFalse();
+            }
+            try (RecordCursor c20 = reader.scanDisk(tables, null, null, 20L)) {
+                assertThat(c20.advance()).isTrue();
+                assertThat(c20.current()).isEqualTo(put("k1", "new-v", 20L));
+                assertThat(c20.advance()).isFalse();
+            }
+        }
+    }
+
+    @Test
     @DisplayName("Point search picks record with highest sequence across multiple SSTables")
     void testPointSearchHighestSequenceWins() throws Exception {
         // Table 1 (older): "key1"@10 (PUT, "old"), "key2"@10 (PUT, "val2")

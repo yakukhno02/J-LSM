@@ -58,11 +58,28 @@ class StorageDiagnosticsTest {
         IntegrityReport report = StorageDiagnostics.inspect(storageIO, tempDir);
         assertThat(report.isHealthy()).isTrue();
         assertThat(report.hasErrors()).isFalse();
+        assertThat(report.hasWarnings()).isFalse();
+        assertThat(report.totalOrphanFiles()).isZero();
         assertThat(report.verifiedTablesCount()).isGreaterThanOrEqualTo(1);
         assertThat(report.verifiedWalsCount()).isGreaterThanOrEqualTo(1);
         assertThat(report.verifiedWalRecordsCount()).isGreaterThanOrEqualTo(1);
         assertThat(report.toFormattedSummary()).contains("status=HEALTHY");
         assertThat(StorageDiagnostics.isHealthyDirectory(storageIO, tempDir)).isTrue();
+        Path corruptedDir = tempDir.resolve("bad-check");
+        Files.createDirectories(corruptedDir);
+        Files.write(corruptedDir.resolve("MANIFEST"), new byte[]{1, 2, 3});
+        assertThat(StorageDiagnostics.isHealthyDirectory(storageIO, corruptedDir)).isFalse();
+
+        IntegrityReport synthetic = new IntegrityReport(
+                false, 1, 2, 3, 4, 5, 6, 2, 3, 1, List.of("warn-1"), List.of("err-1"));
+        assertThat(synthetic.hasWarnings()).isTrue();
+        assertThat(synthetic.totalOrphanFiles()).isEqualTo(5);
+        assertThat(synthetic.toFormattedSummary())
+                .contains("COMPROMISED")
+                .contains("Warnings (1)")
+                .contains("warn-1")
+                .contains("Errors (1)")
+                .contains("err-1");
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         StorageDiagnostics.printReport(report, new PrintStream(baos));

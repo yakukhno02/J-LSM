@@ -39,6 +39,51 @@ class DefaultMemTableTest {
     }
 
     @Test
+    @DisplayName("Covers MemTable default methods and clear()/maxSequence boundary behavior")
+    void testMemTableDefaultMethodsAndClearAndBounds() throws StorageException {
+        java.util.List<InternalRecord> inserted = new java.util.ArrayList<>();
+        MemTable minimal = new MemTable() {
+            @Override public long insert(ByteKey key, InternalRecord record) { inserted.add(record); return 1L; }
+            @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.of(putRecord("k", "v", 1L)); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new DefaultMemTable().scan(fromKey, toKey); }
+            @Override public long byteSize() { return 0; }
+            @Override public boolean isEmpty() { return true; }
+            @Override public void clear() {}
+            @Override public void attachWalId(long walId) {}
+            @Override public java.util.Set<Long> attachedWalIds() { return java.util.Set.of(); }
+        };
+        assertThat(minimal.get(key("k"), 5L)).contains(putRecord("k", "v", 1L));
+        try (RecordCursor c = minimal.scan(null, null, 5L)) {
+            assertThat(c.advance()).isFalse();
+        }
+        assertThat(minimal.deleteRange(key("a"), key("z"), 3L)).isEqualTo(1L);
+        assertThat(inserted).hasSize(1);
+        assertThat(minimal.rangeTombstones()).isEmpty();
+
+        DefaultMemTable mt = new DefaultMemTable();
+        assertThat(mt.insert(key("k1"), putRecord("k1", "v1", 5L))).isGreaterThan(0L);
+        mt.insert(key("k2"), putRecord("k2", "v2", 6L));
+        mt.deleteRange(key("b"), key("d"), 7L);
+        mt.attachWalId(10L);
+        assertThat(mt.get(key("k1"), 5L)).isPresent();
+        assertThat(mt.get(key("k1"), 4L)).isEmpty();
+        // scan boundary [k1, k2) includes k1, excludes k2
+        try (RecordCursor sc = mt.scan(key("k1"), key("k2"), 6L)) {
+            assertThat(sc.advance()).isTrue();
+            assertThat(sc.current().key()).isEqualTo(key("k1"));
+            assertThat(sc.advance()).isFalse();
+        }
+        assertThat(mt.rangeTombstones()).hasSize(1);
+        assertThat(mt.attachedWalIds()).containsExactly(10L);
+
+        mt.clear();
+        assertThat(mt.isEmpty()).isTrue();
+        assertThat(mt.byteSize()).isZero();
+        assertThat(mt.rangeTombstones()).isEmpty();
+        assertThat(mt.attachedWalIds()).isEmpty();
+    }
+
+    @Test
     @DisplayName("Empty MemTable reports correct initial state")
     void testEmptyState() throws StorageException {
         DefaultMemTable memTable = new DefaultMemTable();

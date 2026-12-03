@@ -22,6 +22,118 @@ class StandardStorageIOTest {
 
     private final StandardStorageIO storage = new StandardStorageIO();
 
+    public static final class LockHolder {
+        public static void main(String[] args) throws Exception {
+            Path lockFile = Path.of(args[0]);
+            try (LockHandle handle = new StandardStorageIO().acquireLock(lockFile)) {
+                System.out.println("LOCKED");
+                System.out.flush();
+                System.in.read();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Covers FileChannelIO and FileLockHandle lifecycle, force, truncate, and close idempotency")
+    void testFileChannelIoAndFileLockHandleLifecycle() throws IOException {
+        Path file = tempDir.resolve("lifecycle.bin");
+        FileChannelIO ch = (FileChannelIO) storage.createNew(file);
+        ch.write(ByteBuffer.wrap(new byte[]{1, 2, 3, 4}), 0L);
+        ch.force(false);
+        ch.force(true);
+        assertThat(ch.size()).isEqualTo(4L);
+        assertThatThrownBy(() -> ch.truncate(-1L)).isInstanceOf(IllegalArgumentException.class);
+        ch.truncate(2L);
+        assertThat(ch.size()).isEqualTo(2L);
+        assertThat(ch.fileChannel().isOpen()).isTrue();
+        ch.close();
+        assertThat(ch.fileChannel().isOpen()).isFalse();
+        ch.close(); // idempotent
+
+        assertThatThrownBy(() -> ch.read(ByteBuffer.allocate(1), 0L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Channel is closed");
+        assertThatThrownBy(() -> ch.write(ByteBuffer.allocate(1), 0L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Channel is closed");
+        assertThatThrownBy(ch::size)
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Channel is closed");
+        assertThatThrownBy(() -> ch.truncate(0L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Channel is closed");
+        assertThatThrownBy(() -> ch.force(true))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Channel is closed");
+
+        Path lockPath = tempDir.resolve("single.lock");
+        FileLockHandle lock = (FileLockHandle) storage.acquireLock(lockPath);
+        assertThat(lock.fileLock().isValid()).isTrue();
+        assertThat(lock.fileLock().acquiredBy().isOpen()).isTrue();
+        lock.close();
+        assertThat(lock.fileLock().isValid()).isFalse();
+        assertThat(lock.fileLock().acquiredBy().isOpen()).isFalse();
+        lock.close(); // idempotent
+        // Lock can now be reacquired immediately because channel & lock were released
+        try (LockHandle reacquired = storage.acquireLock(lockPath)) {
+            assertThat(reacquired).isNotNull();
+        }
+    }
+
+    @Test
+    @DisplayName("acquireLock throws IOException when lock is already held by another OS process")
+    void testAcquireLockContendedByExternalProcess() throws Exception {
+        Path lockFile = tempDir.resolve("external.lock");
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String projectClasses = Path.of(StorageIO.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        String testClasses = Path.of(StandardStorageIOTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        String fullCp = projectClasses + java.io.File.pathSeparator + testClasses
+                + java.io.File.pathSeparator + System.getProperty("java.class.path");
+
+        Process process = new ProcessBuilder(javaBin, "-cp", fullCp, LockHolder.class.getName(), lockFile.toString()).start();
+        try {
+            java.io.BufferedReader out = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            assertThat(out.readLine()).isEqualTo("LOCKED");
+            assertThatThrownBy(() -> storage.acquireLock(lockFile))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Lock is already held by another process");
+        } finally {
+            process.getOutputStream().close();
+            process.waitFor();
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Validates null paths, non-directory syncDirectory early return, deleteIfExists dir error, and lock failures")
+    void testValidationSyncNonDirAndLockFailures() throws IOException {
+        Path file = tempDir.resolve("regular.txt");
+        try (ChannelIO ch = storage.createNew(file)) {
+            ch.write(ByteBuffer.wrap(new byte[]{1, 2}), 0L);
+        }
+        // syncDirectory returns early on non-existent paths and non-directory files
+        storage.syncDirectory(tempDir.resolve("missing-subdir"));
+        storage.syncDirectory(file);
+
+        // Non-empty directory deletion throws IOException
+        assertThatThrownBy(() -> storage.deleteIfExists(tempDir)).isInstanceOf(IOException.class);
+
+        // acquireLock on a directory fails cleanly and translates/throws IOException
+        assertThatThrownBy(() -> storage.acquireLock(tempDir)).isInstanceOf(IOException.class);
+
+        assertThatThrownBy(() -> storage.openRead(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.createNew(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.openReadWrite(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.atomicMove(null, file)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.atomicMove(file, null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.syncDirectory(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.deleteIfExists(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> storage.acquireLock(null)).isInstanceOf(NullPointerException.class);
+    }
+
     @Test
     @DisplayName("createNew creates file and allows writing and reading")
     void testCreateNewAndRead() throws IOException {

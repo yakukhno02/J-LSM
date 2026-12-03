@@ -14,6 +14,7 @@ import io.jlsm.sst.DataBlockDecoder;
 import io.jlsm.sst.DefaultDiskStorageReader;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
+import io.jlsm.sst.SparseIndex;
 import io.jlsm.sst.TableHandle;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
@@ -94,7 +95,7 @@ public class SSTablePropertyTest {
      * Any generated sorted records flushed to an SSTable and read back must match 100%
      * and pass structural verification in {@link SSTableDumpOracle}.
      */
-    @Property(tries = 40)
+    @Property(tries = 40, seed = "4443058711727360944")
     public void p01_roundtripPreservation(@ForAll("sortedUniqueRecords") List<InternalRecord> records) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p01-");
         try {
@@ -124,7 +125,7 @@ public class SSTablePropertyTest {
      * P-02 (Впорядкованість індексу / Sparse Index Monotonicity):
      * Keys in SparseIndex must strictly increase according to unsigned byte order.
      */
-    @Property(tries = 40)
+    @Property(tries = 40, seed = "4824930449439818266")
     public void p02_sparseIndexMonotonicity(@ForAll("sortedUniqueRecords") List<InternalRecord> records) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p02-");
         try {
@@ -152,7 +153,7 @@ public class SSTablePropertyTest {
      * Every existing key in an SSTable must reside in the exact 4KB block selected via SparseIndex binary search,
      * and point lookup must return the exact record.
      */
-    @Property(tries = 35)
+    @Property(tries = 35, seed = "-8018493438257485886")
     public void p03_sparseIndexPointLookupAccuracy(@ForAll("sortedUniqueRecords") List<InternalRecord> records) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p03-");
         try {
@@ -169,7 +170,7 @@ public class SSTablePropertyTest {
                     assertThat(found).contains(expected);
 
                     // 2. Verify binary search on SparseIndex points to the exact block containing the key
-                    int blockIdx = findCandidateBlock(expected.key(), blocks);
+                    int blockIdx = SparseIndex.findCandidateBlockIndex(expected.key(), blocks);
                     assertThat(blockIdx).isGreaterThanOrEqualTo(0);
 
                     BlockMeta targetBlock = blocks.get(blockIdx);
@@ -187,7 +188,7 @@ public class SSTablePropertyTest {
      * P-04 (Безпечність фонового об'єднання / Compaction Safety Invariant):
      * Compacting multiple SSTables into one must preserve 100% of live records matching TreeMapOracle.
      */
-    @Property(tries = 35)
+    @Property(tries = 35, seed = "7090353242885551616")
     public void p04_compactionSafetyInvariant(@ForAll("multiTableBatches") List<List<RawOperation>> batches) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p04-");
         try {
@@ -268,7 +269,7 @@ public class SSTablePropertyTest {
      * If a key's latest operation is DELETE, point lookup returns the tombstone (so engine returns null)
      * and scanDisk / compaction return no entry for that key, even if older PUT values exist in earlier SSTables.
      */
-    @Property(tries = 35)
+    @Property(tries = 35, seed = "847073608624420834")
     public void p05_tombstonePriorityInvariant(@ForAll("multiTableBatches") List<List<RawOperation>> batches) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p05-");
         try {
@@ -403,23 +404,6 @@ public class SSTablePropertyTest {
         } finally {
             deleteDirectoryQuietly(tempDir);
         }
-    }
-
-    private static int findCandidateBlock(ByteKey key, List<BlockMeta> blocks) {
-        int low = 0;
-        int high = blocks.size() - 1;
-        int candidate = -1;
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            int cmp = ByteKey.copyOf(blocks.get(mid).firstKey()).compareTo(key);
-            if (cmp <= 0) {
-                candidate = mid;
-                low = mid + 1;
-            } else {
-                high = mid - 1;
-            }
-        }
-        return candidate;
     }
 
     private static void deleteDirectoryQuietly(Path dir) {

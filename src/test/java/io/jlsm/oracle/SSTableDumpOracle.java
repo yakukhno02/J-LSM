@@ -3,6 +3,7 @@ package io.jlsm.oracle;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
@@ -87,7 +88,8 @@ public final class SSTableDumpOracle {
 
             // 1. Validate 32B Header
             ByteBuffer headerBuf = ByteBuffer.allocate(SSTableHeader.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
-            readFully(channel, headerBuf, 0L);
+            ChannelIOUtils.readFullyOrThrowCorruption(
+                    channel, headerBuf, 0L, "Unexpected EOF reading SSTable header");
             headerBuf.flip();
             SSTableHeader header = SSTableHeader.decode(headerBuf);
             if (header.blockSize() != DataBlockEncoder.BLOCK_SIZE) {
@@ -97,7 +99,8 @@ public final class SSTableDumpOracle {
 
             // 2. Validate 40B Footer
             ByteBuffer footerBuf = ByteBuffer.allocate(Footer.FOOTER_SIZE).order(ByteOrder.BIG_ENDIAN);
-            readFully(channel, footerBuf, fileSize - Footer.FOOTER_SIZE);
+            ChannelIOUtils.readFullyOrThrowCorruption(
+                    channel, footerBuf, fileSize - Footer.FOOTER_SIZE, "Unexpected EOF reading SSTable footer");
             footerBuf.flip();
             Footer footer = Footer.decode(footerBuf);
 
@@ -118,14 +121,16 @@ public final class SSTableDumpOracle {
             if (footer.indexOffset() > dataBlocksEndOffset) {
                 int bloomLen = (int) (footer.indexOffset() - dataBlocksEndOffset);
                 ByteBuffer bloomBuf = ByteBuffer.allocate(bloomLen).order(ByteOrder.BIG_ENDIAN);
-                readFully(channel, bloomBuf, dataBlocksEndOffset);
+                ChannelIOUtils.readFullyOrThrowCorruption(
+                        channel, bloomBuf, dataBlocksEndOffset, "Unexpected EOF reading SSTable bloom filter");
                 bloomBuf.flip();
                 bloomFilter = io.jlsm.sst.BloomFilter.decode(bloomBuf);
             }
 
             // 3. Validate SparseIndex
             ByteBuffer indexBuf = ByteBuffer.allocate((int) footer.indexLength()).order(ByteOrder.BIG_ENDIAN);
-            readFully(channel, indexBuf, footer.indexOffset());
+            ChannelIOUtils.readFullyOrThrowCorruption(
+                    channel, indexBuf, footer.indexOffset(), "Unexpected EOF reading SSTable sparse index");
             indexBuf.flip();
             SparseIndex sparseIndex = SparseIndex.decode(indexBuf);
 
@@ -166,7 +171,8 @@ public final class SSTableDumpOracle {
             for (int i = 0; i < indexBlocks.size(); i++) {
                 BlockMeta meta = indexBlocks.get(i);
                 rawBlockBuf.clear();
-                readFully(channel, rawBlockBuf, meta.blockOffset());
+                ChannelIOUtils.readFullyOrThrowCorruption(
+                        channel, rawBlockBuf, meta.blockOffset(), "Unexpected EOF reading SSTable data block");
                 rawBlockBuf.flip();
 
                 byte[] rawBytes = rawBlockBuf.array();
@@ -250,17 +256,5 @@ public final class SSTableDumpOracle {
                     hex.formatHex(firstKey)));
         }
         return sb.toString();
-    }
-
-    private static void readFully(ChannelIO channel, ByteBuffer dst, long position) throws IOException, StorageException {
-        long currentPos = position;
-        while (dst.hasRemaining()) {
-            int read = channel.read(dst, currentPos);
-            if (read < 0) {
-                throw new StorageException(ErrorCode.CORRUPTION,
-                        "Unexpected EOF reading SSTable at offset " + currentPos);
-            }
-            currentPos += read;
-        }
     }
 }

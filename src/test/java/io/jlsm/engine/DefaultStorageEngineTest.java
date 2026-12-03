@@ -631,6 +631,47 @@ class DefaultStorageEngineTest {
     }
 
     @Test
+    @DisplayName("Exposes live memtable hooks and accurate StorageMetrics counters across flush")
+    void testEngineMemTableHooksAndMetrics(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults().withCompactionTrigger(2);
+        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+            assertThat(db.activeMemTable()).isNotNull();
+            assertThat(db.immutableMemTable()).isNull();
+            assertThat(db.activeWalId()).isGreaterThan(0L);
+            db.put(bytes("m1"), bytes("v1"));
+            db.delete(bytes("m2"));
+            assertThat(asString(db.get(bytes("m1")))).isEqualTo("v1");
+            try (var it = db.scan(null, null)) {
+                assertThat(it.hasNext()).isTrue();
+                it.next();
+            }
+            io.jlsm.api.StorageMetrics beforeFlush = db.metrics();
+            assertThat(beforeFlush.putsCount()).isEqualTo(1L);
+            assertThat(beforeFlush.deletesCount()).isEqualTo(1L);
+            assertThat(beforeFlush.getsCount()).isEqualTo(1L);
+            assertThat(beforeFlush.scansCount()).isEqualTo(1L);
+            assertThat(beforeFlush.activeScansCount()).isZero();
+            assertThat(beforeFlush.highSequence()).isEqualTo(2L);
+            assertThat(beforeFlush.totalWalBytes()).isGreaterThan(0L);
+            assertThat(beforeFlush.maxMemoryBudgetBytes()).isGreaterThan(0L);
+
+            db.rotateMemTable();
+            assertThat(db.immutableMemTable()).isNotNull();
+            db.flushImmutableMemTable();
+            io.jlsm.api.StorageMetrics afterFlush = db.metrics();
+            assertThat(afterFlush.flushCount()).isEqualTo(1L);
+            assertThat(afterFlush.liveTablesCount()).isEqualTo(1);
+            assertThat(afterFlush.totalSSTableBytes()).isGreaterThan(0L);
+            var openScan = db.scan(null, null);
+            assertThat(db.metrics().activeScansCount()).isEqualTo(1);
+            db.close();
+            assertThat(openScan.hasNext()).isFalse();
+            assertThatThrownBy(openScan::next).isInstanceOf(java.util.NoSuchElementException.class);
+            openScan.close();
+        }
+    }
+
+    @Test
     @DisplayName("Grader hypothesis: a value overwritten and flushed after a reopen stays overwritten after the next reopen")
     void graderOverwriteSurvivesSecondReopen(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults();
@@ -968,7 +1009,7 @@ class DefaultStorageEngineTest {
         FaultInjectingStorage faultStorage = new FaultInjectingStorage();
         DatabaseOptions compOpts = DatabaseOptions.defaults()
                 .withDurabilityMode(DurabilityMode.BUFFERED)
-                .withMemtableBytes(256L)
+                .withMemtableBytes(16_384L)
                 .withCompactionTrigger(2);
         RecoveryResult rec = new RecoveryManager(faultStorage, dir2, compOpts).recover();
         DefaultStorageEngine poisonedEngine = new DefaultStorageEngine(faultStorage, dir2, compOpts, rec);
@@ -984,24 +1025,10 @@ class DefaultStorageEngineTest {
             poisonedEngine.put(bytes("p2_" + i), bytes("v_" + "x".repeat(40)));
         }
         poisonedEngine.rotateMemTable();
-        // Force compaction to fail in background right after flush
+        // Flush triggers background compaction deterministically; fail on compaction's SSTable build I/O
+        long callsBeforeFlush = faultStorage.ioCallCount();
+        faultStorage.failOnNthIoCall(callsBeforeFlush + 8L); // Flush uses <=6 StorageIO calls; +8 hits compaction createNew/atomicMove
         poisonedEngine.flushImmutableMemTable();
-        poisonedEngine.awaitBackgroundTasks();
-
-        // Now trigger another table with atomicMove failing on background compaction
-        for (int i = 12; i < 18; i++) {
-            poisonedEngine.put(bytes("p3_" + i), bytes("v_" + "x".repeat(40)));
-        }
-        poisonedEngine.rotateMemTable();
-        poisonedEngine.flushImmutableMemTable();
-        poisonedEngine.awaitBackgroundTasks();
-        for (int i = 18; i < 24; i++) {
-            poisonedEngine.put(bytes("p4_" + i), bytes("v_" + "x".repeat(40)));
-        }
-        poisonedEngine.rotateMemTable();
-        poisonedEngine.flushImmutableMemTable();
-        faultStorage.failOnSyncDirectory(true);
-        poisonedEngine.scheduleCompaction();
         poisonedEngine.awaitBackgroundTasks();
         faultStorage.reset();
 

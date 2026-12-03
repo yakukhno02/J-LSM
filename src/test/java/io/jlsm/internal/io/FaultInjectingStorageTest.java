@@ -21,6 +21,80 @@ class FaultInjectingStorageTest {
     private final FaultInjectingStorage storage = new FaultInjectingStorage();
 
     @Test
+    @DisplayName("Simulates non-failing partial writes and reads across SSTable, WAL, and Manifest")
+    void testNonFailingPartialReadAndWriteLoops() throws Exception {
+        storage.setMaxWriteBytesPerCall(13);
+        storage.setMaxReadBytesPerCall(11);
+
+        io.jlsm.sst.DefaultSSTableFlusher flusher = new io.jlsm.sst.DefaultSSTableFlusher(tempDir, storage);
+        java.util.List<io.jlsm.internal.model.InternalRecord> records = new java.util.ArrayList<>();
+        for (int i = 0; i < 120; i++) {
+            records.add(io.jlsm.internal.model.InternalRecord.put(
+                    io.jlsm.internal.model.ByteKey.copyOf(String.format("k-%04d", i).getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    ("val-" + i + "-padding-for-multiple-blocks").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    i + 1L));
+        }
+
+        io.jlsm.manifest.TableMeta meta = flusher.build(1L, new io.jlsm.internal.model.RecordCursor() {
+            int idx = -1;
+            @Override public boolean advance() { return ++idx < records.size(); }
+            @Override public io.jlsm.internal.model.InternalRecord current() { return records.get(idx); }
+            @Override public void close() {}
+        });
+
+        assertThat(storage.writeCallCount()).isGreaterThan(500L);
+
+        try (io.jlsm.sst.DefaultTableHandle handle = io.jlsm.sst.DefaultTableHandle.open(storage, flusher.sstPath(1L), meta)) {
+            assertThat(handle.get(records.get(0).key())).contains(records.get(0));
+            assertThat(handle.get(records.get(119).key())).contains(records.get(119));
+            assertThat(handle.lastKey()).contains(records.get(119).key());
+        }
+        assertThat(storage.readCallCount()).isGreaterThan(100L);
+
+        // Also test WAL and Manifest under chunked I/O
+        storage.reset();
+        storage.setMaxWriteBytesPerCall(3);
+        storage.setMaxReadBytesPerCall(3);
+        Path walFile = tempDir.resolve("000001.wal");
+        try (io.jlsm.wal.DefaultWalWriter writer = io.jlsm.wal.DefaultWalWriter.create(
+                storage.createNew(walFile), 1L, io.jlsm.api.DurabilityMode.BUFFERED)) {
+            writer.append(1L, io.jlsm.internal.model.RecordKind.PUT,
+                    "wk".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    "wv".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        try (io.jlsm.wal.DefaultWalReader reader = io.jlsm.wal.DefaultWalReader.open(storage.openRead(walFile), walFile)) {
+            io.jlsm.internal.model.RecordCursor c = reader.openCursor();
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current().key().bytes()).isEqualTo("wk".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        Path manifestFile = tempDir.resolve("MANIFEST");
+        try (io.jlsm.manifest.DefaultManifestStore store = io.jlsm.manifest.DefaultManifestStore.open(
+                storage.openReadWrite(manifestFile), manifestFile, io.jlsm.manifest.ManifestSnapshot.empty())) {
+            store.commit(new io.jlsm.manifest.ManifestSnapshot(2L, 10L, 1L, java.util.List.of(), java.util.List.of(meta)));
+        }
+        try (io.jlsm.manifest.DefaultManifestStore reopened = io.jlsm.manifest.DefaultManifestStore.open(
+                storage.openReadWrite(manifestFile), manifestFile, io.jlsm.manifest.ManifestSnapshot.empty())) {
+            assertThat(reopened.currentSnapshot().tables()).containsExactly(meta);
+        }
+
+        // Chunked limit + corruptNextWrite + failAfterBytesWritten + disable <=0
+        storage.reset();
+        storage.setMaxWriteBytesPerCall(4);
+        storage.failAfterBytesWritten(6);
+        try (ChannelIO ch = storage.createNew(tempDir.resolve("chunk-fail.bin"))) {
+            ByteBuffer src = ByteBuffer.wrap(new byte[]{1, 2, 3, 4, 5, 6, 7, 8});
+            assertThat(ch.write(src, 0L)).isEqualTo(4);
+            assertThatThrownBy(() -> ch.write(src, 4L)).isInstanceOf(IOException.class);
+        }
+
+        storage.reset();
+        storage.setMaxWriteBytesPerCall(0);
+        storage.setMaxReadBytesPerCall(-1);
+        assertThat(storage.ioCallCount()).isZero();
+    }
+
+    @Test
     @DisplayName("setDiskFull causes subsequent write operations to fail with IOException")
     void testDiskFullInjection() throws IOException {
         Path file = tempDir.resolve("disk-full.bin");

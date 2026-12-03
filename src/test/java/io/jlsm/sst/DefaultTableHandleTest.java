@@ -62,6 +62,313 @@ class DefaultTableHandleTest {
     }
 
     @Test
+    @DisplayName("Covers default interface methods on TableHandle and SSTableFlusher")
+    void testInterfaceDefaultMethods() throws Exception {
+        TableHandle minimal = new TableHandle() {
+            @Override public long id() { return 1L; }
+            @Override public long minSequence() { return 0L; }
+            @Override public long maxSequence() { return 0L; }
+            @Override public long recordCount() { return 0L; }
+            @Override public long fileSize() { return 0L; }
+            @Override public void pin() {}
+            @Override public void unpin() {}
+            @Override public boolean isClosed() { return false; }
+            @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new ListCursor(List.of()); }
+            @Override public void close() {}
+        };
+        assertThat(minimal.fileSize()).isZero();
+        assertThat(minimal.mightContain(ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8)))).isTrue();
+        assertThat(minimal.firstKey()).isEmpty();
+        assertThat(minimal.lastKey()).isEmpty();
+        assertThat(minimal.rangeTombstones()).isEmpty();
+
+        SSTableFlusher noopFlusher = (fileId, entries) -> null;
+        noopFlusher.deleteTableIfExists(99L);
+
+        // Without bloom filter enabled -> mightContain() always returns true; pin/unpin closes channel on last unpin
+        DefaultSSTableFlusher noBloomFlusher = new DefaultSSTableFlusher(tempDir, storageIO, false);
+        TableMeta noBloomMeta = noBloomFlusher.build(98L, new ListCursor(List.of(put("k1", "v1", 1L))));
+        java.util.concurrent.atomic.AtomicBoolean chClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        io.jlsm.internal.io.ChannelIO realNoBloom = storageIO.openRead(noBloomFlusher.sstPath(98L));
+        io.jlsm.internal.io.ChannelIO wrapped = new io.jlsm.internal.io.ChannelIO() {
+            @Override public int read(java.nio.ByteBuffer d, long p) throws java.io.IOException { return realNoBloom.read(d, p); }
+            @Override public int write(java.nio.ByteBuffer s, long p) throws java.io.IOException { return realNoBloom.write(s, p); }
+            @Override public long size() throws java.io.IOException { return realNoBloom.size(); }
+            @Override public void truncate(long s) throws java.io.IOException { realNoBloom.truncate(s); }
+            @Override public void force(boolean m) throws java.io.IOException { realNoBloom.force(m); }
+            @Override public void close() throws java.io.IOException { chClosed.set(true); realNoBloom.close(); }
+        };
+        DefaultTableHandle hNoBloom = DefaultTableHandle.open(wrapped, noBloomMeta);
+        assertThat(hNoBloom.mightContain(ByteKey.copyOf("absent".getBytes(StandardCharsets.UTF_8)))).isTrue();
+        hNoBloom.pin();
+        hNoBloom.close();
+        assertThat(hNoBloom.isClosed()).isFalse();
+        assertThat(chClosed.get()).isFalse(); // pinned: channel stays open
+        hNoBloom.unpin();
+        assertThat(hNoBloom.isClosed()).isTrue();
+        assertThat(chClosed.get()).isTrue(); // refCount == 0: closes channel
+        assertThatThrownBy(() -> hNoBloom.get(ByteKey.copyOf("k1".getBytes(StandardCharsets.UTF_8))))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CLOSED));
+    }
+
+    @Test
+    @DisplayName("Fixes: lastKey and rangeTombstones propagate errors cleanly without swallowing or caching partials")
+    void testLastKeyAndRangeTombstonesErrorPropagationAndOpenBounds() throws Exception {
+        ByteKey kA = ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
+        ByteKey kC = ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8));
+        ByteKey kE = ByteKey.copyOf("e".getBytes(StandardCharsets.UTF_8));
+        ByteKey kZ = ByteKey.copyOf("z".getBytes(StandardCharsets.UTF_8));
+
+        // 1. Empty SSTable: meta==null -> [0, 0] bounds, lastKey() empty, rangeTombstones() empty
+        TableMeta emptyMeta = flusher.build(101L, new ListCursor(List.of()));
+        Path emptyPath = flusher.sstPath(101L);
+        try (DefaultTableHandle emptyStandalone = DefaultTableHandle.open(storageIO, emptyPath)) {
+            assertThat(emptyStandalone.minSequence()).isZero();
+            assertThat(emptyStandalone.maxSequence()).isZero();
+            assertThat(emptyStandalone.lastKey()).isEmpty();
+            assertThat(emptyStandalone.rangeTombstones()).isEmpty();
+            assertThat(emptyStandalone.get(kA)).isEmpty();
+            try (RecordCursor c = emptyStandalone.scan(null, null)) {
+                assertThat(c.advance()).isFalse();
+            }
+        }
+
+        // Non-empty 3-arg open rejects null meta, while 2-arg uses [0, Long.MAX_VALUE]
+        TableMeta nonEmptyMeta = flusher.build(102L, new ListCursor(List.of(put("b", "v", 10L))));
+        Path nonEmptyPath = flusher.sstPath(102L);
+        assertThatThrownBy(() -> DefaultTableHandle.open(storageIO, nonEmptyPath, null))
+                .isInstanceOf(NullPointerException.class);
+        try (DefaultTableHandle nonEmptyStandalone = DefaultTableHandle.open(storageIO, nonEmptyPath)) {
+            assertThat(nonEmptyStandalone.minSequence()).isZero();
+            assertThat(nonEmptyStandalone.maxSequence()).isEqualTo(Long.MAX_VALUE);
+        }
+
+        // 2. Multi-block SSTable with RangeDelete: transient IOException must NOT cache partial tombstones
+        List<InternalRecord> records = new ArrayList<>();
+        records.add(InternalRecord.rangeDelete(kA, kC, 1L));
+        for (int i = 0; i < 120; i++) {
+            records.add(put(String.format("m-%04d", i), "payload-val-" + i, i + 2L));
+        }
+        records.add(InternalRecord.rangeDelete(kE, kZ, 200L));
+        records.sort(java.util.Comparator.comparing(InternalRecord::key));
+
+        TableMeta rangeMeta = flusher.build(103L, new ListCursor(records));
+        Path rangePath = flusher.sstPath(103L);
+        io.jlsm.internal.io.ChannelIO realCh = storageIO.openRead(rangePath);
+        java.util.concurrent.atomic.AtomicInteger dataReads = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean failSecondBlockRead = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean failAllDataReads = new java.util.concurrent.atomic.AtomicBoolean(false);
+        io.jlsm.internal.io.ChannelIO flakyCh = new io.jlsm.internal.io.ChannelIO() {
+            @Override
+            public int read(java.nio.ByteBuffer dst, long position) throws java.io.IOException {
+                if (dst.remaining() == DataBlockEncoder.BLOCK_SIZE) {
+                    if (failAllDataReads.get()) {
+                        throw new java.io.IOException("simulated disk read failure");
+                    }
+                    if (failSecondBlockRead.get() && dataReads.incrementAndGet() == 2) {
+                        throw new java.io.IOException("transient block 2 failure");
+                    }
+                }
+                return realCh.read(dst, position);
+            }
+            @Override public int write(java.nio.ByteBuffer src, long position) throws java.io.IOException { return realCh.write(src, position); }
+            @Override public long size() throws java.io.IOException { return realCh.size(); }
+            @Override public void truncate(long size) throws java.io.IOException { realCh.truncate(size); }
+            @Override public void force(boolean metaData) throws java.io.IOException { realCh.force(metaData); }
+            @Override public void close() throws java.io.IOException { realCh.close(); }
+        };
+
+        try (DefaultTableHandle h = DefaultTableHandle.open(flakyCh, rangeMeta)) {
+            assertThatThrownBy(h::rangeTombstones)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+
+            // Clear transient error and retry: must return ALL 2 range tombstones (not an incomplete cached list)
+            failSecondBlockRead.set(false);
+            List<io.jlsm.internal.model.RangeTombstone> tombstones = h.rangeTombstones();
+            assertThat(tombstones).hasSize(2);
+            assertThat(h.rangeTombstones()).isSameAs(tombstones).hasSize(2);
+
+            // Check lastKey() propagates IOException and caches once read succeeds
+            failAllDataReads.set(true);
+            assertThatThrownBy(h::lastKey)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+            assertThatThrownBy(() -> h.get(kE))
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+            try (RecordCursor scanCur = h.scan(null, null)) {
+                assertThatThrownBy(scanCur::advance)
+                        .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+            }
+
+            failAllDataReads.set(false);
+            assertThat(h.lastKey()).isPresent();
+            assertThat(h.lastKey()).isPresent(); // cached hit
+        }
+
+        // 3. Corrupted last data block CRC: both lastKey() and rangeTombstones() throw CORRUPTION (no fallback!)
+        Path corruptPath = tempDir.resolve("000104.sst");
+        java.nio.file.Files.copy(rangePath, corruptPath);
+        try (io.jlsm.internal.io.ChannelIO rw = storageIO.openReadWrite(corruptPath)) {
+            // Corrupt CRC byte at end of last data block (right before bloom/index)
+            Footer f = DefaultTableHandle.open(storageIO, corruptPath, rangeMeta).footer();
+            long lastBlockCrcPos = SSTableHeader.HEADER_SIZE + (long) f.blockCount() * DataBlockEncoder.BLOCK_SIZE - 1L;
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(1);
+            rw.read(b, lastBlockCrcPos);
+            b.put(0, (byte) (b.get(0) ^ 0xFF));
+            b.flip();
+            rw.write(b, lastBlockCrcPos);
+        }
+        try (DefaultTableHandle corrupted = DefaultTableHandle.open(storageIO, corruptPath, rangeMeta)) {
+            assertThatThrownBy(corrupted::lastKey)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+            assertThatThrownBy(corrupted::rangeTombstones)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+        }
+
+        // Zero-record block corruption on lastKey()
+        byte[] emptyBlockFile = buildSyntheticSstable(1, 0, SSTableHeader.HEADER_SIZE + 4096L, 0L);
+        byte[] zeroRecordBlock = new byte[DataBlockEncoder.BLOCK_SIZE];
+        java.nio.ByteBuffer zb = java.nio.ByteBuffer.wrap(zeroRecordBlock).order(java.nio.ByteOrder.BIG_ENDIAN);
+        zb.putInt(0, 0);
+        zb.putInt(4, DataBlockEncoder.BLOCK_HEADER_SIZE);
+        java.util.zip.CRC32 blockCrc = new java.util.zip.CRC32();
+        blockCrc.update(zeroRecordBlock, 0, DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT);
+        zb.putInt(DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT, (int) blockCrc.getValue());
+        System.arraycopy(zeroRecordBlock, 0, emptyBlockFile, SSTableHeader.HEADER_SIZE, DataBlockEncoder.BLOCK_SIZE);
+        try (DefaultTableHandle zeroBlockHandle = DefaultTableHandle.open(byteChannel(emptyBlockFile, emptyBlockFile.length, false), null)) {
+            assertThatThrownBy(zeroBlockHandle::lastKey)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+        }
+    }
+
+    @Test
+    @DisplayName("Validates open() corruption guards, cursor lifecycle errors, and edge scans")
+    void testOpenCorruptionAndCursorLifecycle() throws Exception {
+        // channel.size() throws IOException
+        assertThatThrownBy(() -> DefaultTableHandle.open(byteChannel(new byte[100], 100L, true), null))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+
+        // Invalid footer index bounds (indexOffset < dataEndOffset and indexOffset + len > size - 40)
+        byte[] badIdxLow = buildSyntheticSstableWithIndex(2, 16L, 8L, 0);
+        assertThatThrownBy(() -> DefaultTableHandle.open(byteChannel(badIdxLow, badIdxLow.length, false), null))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        byte[] badIdxHigh = buildSyntheticSstableWithIndex(0, SSTableHeader.HEADER_SIZE, 100L, 0);
+        assertThatThrownBy(() -> DefaultTableHandle.open(byteChannel(badIdxHigh, badIdxHigh.length, false), null))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Block count mismatch between footer and sparse index
+        byte[] badBlockCount = buildSyntheticSstable(1, 1, SSTableHeader.HEADER_SIZE + 4096L, 0L);
+        assertThatThrownBy(() -> DefaultTableHandle.open(byteChannel(badBlockCount, badBlockCount.length, false), null))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Bloom length > Integer.MAX_VALUE guard
+        long fakeSize = SSTableHeader.HEADER_SIZE + (long) Integer.MAX_VALUE + 256L;
+        io.jlsm.internal.io.ChannelIO hugeBloomCh = new io.jlsm.internal.io.ChannelIO() {
+            final byte[] hdr = SSTableHeader.encode(1L);
+            final byte[] idx = SparseIndex.encode(List.of());
+            final byte[] ftr = new Footer(fakeSize - Footer.FOOTER_SIZE - idx.length, idx.length, 0L, 0, Footer.CURRENT_VERSION).encode();
+            @Override public int read(java.nio.ByteBuffer dst, long pos) {
+                if (pos == 0L) {
+                    dst.put(hdr, 0, Math.min(hdr.length, dst.remaining()));
+                    return hdr.length;
+                }
+                if (pos >= fakeSize - Footer.FOOTER_SIZE) {
+                    dst.put(ftr, 0, Math.min(ftr.length, dst.remaining()));
+                    return ftr.length;
+                }
+                return -1;
+            }
+            @Override public int write(java.nio.ByteBuffer src, long position) { return 0; }
+            @Override public long size() { return fakeSize; }
+            @Override public void truncate(long size) {}
+            @Override public void force(boolean metaData) {}
+            @Override public void close() {}
+        };
+        assertThatThrownBy(() -> DefaultTableHandle.open(hugeBloomCh, null))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Cursor edge cases: inverted bounds, key < firstKey, current before/after EOF, double close, closed errors
+        TableMeta meta = flusher.build(105L, new ListCursor(List.of(put("b", "2", 1L), put("d", "4", 2L))));
+        try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(105L), meta)) {
+            assertThat(handle.get(ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8)))).isEmpty();
+
+            // Inverted scan range [d, b) -> immediately empty
+            try (RecordCursor inverted = handle.scan(
+                    ByteKey.copyOf("d".getBytes(StandardCharsets.UTF_8)),
+                    ByteKey.copyOf("b".getBytes(StandardCharsets.UTF_8)))) {
+                assertThat(inverted.advance()).isFalse();
+            }
+
+            // Full scan lifecycle
+            RecordCursor cur = handle.scan(
+                    ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8)),
+                    ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8)));
+            assertThatThrownBy(cur::current).isInstanceOf(IllegalStateException.class);
+            assertThat(cur.advance()).isTrue();
+            assertThat(cur.current().key()).isEqualTo(ByteKey.copyOf("b".getBytes(StandardCharsets.UTF_8)));
+            assertThat(cur.advance()).isFalse();
+            assertThatThrownBy(cur::current).isInstanceOf(IllegalStateException.class);
+            cur.close();
+            cur.close(); // idempotent
+            assertThatThrownBy(cur::advance).isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CLOSED));
+            assertThatThrownBy(cur::current).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    private static byte[] buildSyntheticSstable(int footerBlocks, int actualIndexBlocks, long indexOffset, long totalRecords) {
+        List<BlockMeta> metas = new ArrayList<>();
+        for (int i = 0; i < actualIndexBlocks; i++) {
+            metas.add(new BlockMeta(SSTableHeader.HEADER_SIZE + (long) i * DataBlockEncoder.BLOCK_SIZE, DataBlockEncoder.BLOCK_SIZE, new byte[]{'a'}));
+        }
+        if (footerBlocks == 1 && actualIndexBlocks == 0) {
+            metas.add(new BlockMeta(SSTableHeader.HEADER_SIZE, DataBlockEncoder.BLOCK_SIZE, new byte[]{'a'}));
+        }
+        byte[] hdr = SSTableHeader.encode(1L);
+        byte[] idx = (footerBlocks == 1 && actualIndexBlocks == 0)
+                ? SparseIndex.encode(metas)
+                : SparseIndex.encode(List.of());
+        byte[] ftr = new Footer(indexOffset, idx.length, totalRecords, footerBlocks, Footer.CURRENT_VERSION).encode();
+        int totalLen = (int) (indexOffset + idx.length + Footer.FOOTER_SIZE);
+        byte[] full = new byte[totalLen];
+        System.arraycopy(hdr, 0, full, 0, hdr.length);
+        System.arraycopy(idx, 0, full, (int) indexOffset, idx.length);
+        System.arraycopy(ftr, 0, full, totalLen - Footer.FOOTER_SIZE, ftr.length);
+        return full;
+    }
+
+    private static byte[] buildSyntheticSstableWithIndex(int footerBlocks, long indexOffset, long indexLength, int dummy) {
+        byte[] hdr = SSTableHeader.encode(1L);
+        byte[] ftr = new Footer(indexOffset, indexLength, 0L, footerBlocks, Footer.CURRENT_VERSION).encode();
+        int totalLen = SSTableHeader.HEADER_SIZE + (footerBlocks * DataBlockEncoder.BLOCK_SIZE) + 16 + Footer.FOOTER_SIZE;
+        byte[] full = new byte[totalLen];
+        System.arraycopy(hdr, 0, full, 0, hdr.length);
+        System.arraycopy(ftr, 0, full, totalLen - Footer.FOOTER_SIZE, ftr.length);
+        return full;
+    }
+
+    private static io.jlsm.internal.io.ChannelIO byteChannel(byte[] data, long reportedSize, boolean failSize) {
+        return new io.jlsm.internal.io.ChannelIO() {
+            @Override public int read(java.nio.ByteBuffer dst, long position) {
+                if (position < 0 || position >= data.length) {
+                    return -1;
+                }
+                int n = Math.min(dst.remaining(), data.length - (int) position);
+                dst.put(data, (int) position, n);
+                return n;
+            }
+            @Override public int write(java.nio.ByteBuffer src, long position) { return 0; }
+            @Override public long size() throws java.io.IOException {
+                if (failSize) throw new java.io.IOException("size failure");
+                return reportedSize;
+            }
+            @Override public void truncate(long size) {}
+            @Override public void force(boolean metaData) {}
+            @Override public void close() {}
+        };
+    }
+
+    @Test
     @DisplayName("Opens fixture sstable-minimal.bin and performs successful point lookups")
     void testOpenFixtureAndPointLookup() throws Exception {
         Path fixturePath = tempDir.resolve("000001.sst");

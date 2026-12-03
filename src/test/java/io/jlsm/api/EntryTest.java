@@ -40,11 +40,17 @@ class EntryTest {
         Entry e2 = new Entry(new byte[]{1}, new byte[]{2}, false);
         Entry e3Tombstone = new Entry(new byte[]{1}, new byte[]{2}, true);
         Entry e4DiffVal = new Entry(new byte[]{1}, new byte[]{3}, false);
+        Entry e5DiffKey = new Entry(new byte[]{9}, new byte[]{2}, false);
 
+        assertThat(e1.equals(e1)).isTrue();
+        assertThat(e1.isTombstone()).isFalse();
         assertThat(e1).isEqualTo(e2);
         assertThat(e1.hashCode()).isEqualTo(e2.hashCode());
         assertThat(e1).isNotEqualTo(e3Tombstone);
         assertThat(e1).isNotEqualTo(e4DiffVal);
+        assertThat(e1).isNotEqualTo(e5DiffKey);
+        assertThat(e1.hashCode()).isNotEqualTo(e4DiffVal.hashCode());
+        assertThat(e1.hashCode()).isNotEqualTo(e5DiffKey.hashCode());
         assertThat(e1.equals("other")).isFalse();
         assertThat(e1.equals(null)).isFalse();
     }

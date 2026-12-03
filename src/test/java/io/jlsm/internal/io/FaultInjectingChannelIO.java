@@ -20,40 +20,64 @@ public final class FaultInjectingChannelIO implements ChannelIO {
 
     @Override
     public int read(ByteBuffer dst, long position) throws IOException {
+        Objects.requireNonNull(dst, "dst cannot be null");
+        storage.recordReadCall();
+        int maxChunk = storage.getMaxReadBytesPerCall();
+        if (maxChunk > 0 && dst.remaining() > maxChunk) {
+            int originalLimit = dst.limit();
+            dst.limit(dst.position() + maxChunk);
+            try {
+                return delegate.read(dst, position);
+            } finally {
+                dst.limit(originalLimit);
+            }
+        }
         return delegate.read(dst, position);
     }
 
     @Override
     public int write(ByteBuffer src, long position) throws IOException {
         Objects.requireNonNull(src, "src cannot be null");
+        storage.recordWriteCall();
 
         if (storage.isDiskFull()) {
             throw new IOException("FaultInjection: disk is full");
         }
 
-        if (storage.consumeCorruptNextWrite()) {
-            if (src.hasRemaining()) {
-                ByteBuffer copy = ByteBuffer.allocate(src.remaining());
-                copy.put(src.duplicate());
-                copy.flip();
-                // Flip lowest bit of the first byte to corrupt CRC / payload
-                copy.put(0, (byte) (copy.get(0) ^ 0x01));
-                int written = delegate.write(copy, position);
-                src.position(src.position() + written);
-                return written;
-            }
+        int maxChunk = storage.getMaxWriteBytesPerCall();
+        if (storage.consumeCorruptNextWrite() && src.hasRemaining()) {
+            int toCopy = (maxChunk > 0) ? Math.min(src.remaining(), maxChunk) : src.remaining();
+            ByteBuffer slice = src.duplicate();
+            slice.limit(slice.position() + toCopy);
+            ByteBuffer copy = ByteBuffer.allocate(toCopy);
+            copy.put(slice);
+            copy.flip();
+            // Flip lowest bit of the first byte to corrupt CRC / payload
+            copy.put(0, (byte) (copy.get(0) ^ 0x01));
+            int written = delegate.write(copy, position);
+            src.position(src.position() + Math.max(0, written));
+            return written;
         }
 
         AtomicLong allowance = storage.getRemainingBytesBeforeFail();
         long remaining = allowance.get();
         if (remaining >= 0) {
-            int toWrite = src.remaining();
             if (remaining == 0) {
                 throw new IOException("FaultInjection: write failure triggered after specified byte limit");
             }
+            int toWrite = (maxChunk > 0) ? Math.min(src.remaining(), maxChunk) : src.remaining();
             if (toWrite <= remaining) {
-                allowance.addAndGet(-toWrite);
-                return delegate.write(src, position);
+                int originalLimit = src.limit();
+                src.limit(src.position() + toWrite);
+                try {
+                    int written = delegate.write(src, position);
+                    if (written > 0) {
+                        allowance.addAndGet(-written);
+                    }
+                    return written;
+                } finally {
+                    src.limit(originalLimit);
+                }
             } else {
                 int allowed = (int) remaining;
                 allowance.set(0);
@@ -65,6 +89,16 @@ public final class FaultInjectingChannelIO implements ChannelIO {
                     src.limit(originalLimit);
                 }
                 throw new IOException("FaultInjection: write truncated and failed after writing " + allowed + " bytes");
+            }
+        }
+
+        if (maxChunk > 0 && src.remaining() > maxChunk) {
+            int originalLimit = src.limit();
+            src.limit(src.position() + maxChunk);
+            try {
+                return delegate.write(src, position);
+            } finally {
+                src.limit(originalLimit);
             }
         }
 

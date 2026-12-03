@@ -269,6 +269,16 @@ class SizeTieredCompactionPlannerTest {
         Optional<CompactionPlan> unorderedPlan = planner.plan(List.of(s2, b0_t2, s1, b0_t1));
         assertThat(unorderedPlan).isPresent();
         assertThat(unorderedPlan.get().selectedTables()).containsExactly(s1, s2);
+
+        // Exact tie in count AND totalBytes prefers earlier bucket (lower startIndex)
+        TableHandle e1 = stubTable(11L, 1L, 10L, 5L, 100_000L);
+        TableHandle e2 = stubTable(12L, 11L, 20L, 5L, 100_000L);
+        TableHandle midHuge = stubTable(13L, 21L, 30L, 5L, 500_000L);
+        TableHandle l1 = stubTable(14L, 31L, 40L, 5L, 100_000L);
+        TableHandle l2 = stubTable(15L, 41L, 50L, 5L, 100_000L);
+        Optional<CompactionPlan> tieStartIdx = planner.plan(List.of(e1, e2, midHuge, l1, l2));
+        assertThat(tieStartIdx).isPresent();
+        assertThat(tieStartIdx.get().selectedTables()).containsExactly(e1, e2);
     }
 
     private static InternalRecord put(String key, String val, long seq) {
