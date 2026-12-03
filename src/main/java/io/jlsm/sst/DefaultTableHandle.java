@@ -3,6 +3,7 @@ package io.jlsm.sst;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
@@ -62,15 +63,22 @@ public final class DefaultTableHandle implements TableHandle {
 
     /**
      * Opens an SSTable from disk using the provided StorageIO and Path, without external manifest metadata.
+     * Sequence bounds fall back to {@code [0, 0]} when empty or {@code [0, Long.MAX_VALUE]} when non-empty.
      */
     public static DefaultTableHandle open(StorageIO storageIO, Path file) throws StorageException {
-        return open(storageIO, file, null);
+        return openWithOptionalMeta(storageIO, file, null);
     }
 
     /**
      * Opens an SSTable from disk using the provided StorageIO, Path, and manifest {@link TableMeta}.
      */
     public static DefaultTableHandle open(StorageIO storageIO, Path file, TableMeta meta) throws StorageException {
+        Objects.requireNonNull(meta, "meta cannot be null");
+        return openWithOptionalMeta(storageIO, file, meta);
+    }
+
+    private static DefaultTableHandle openWithOptionalMeta(StorageIO storageIO, Path file, TableMeta meta)
+            throws StorageException {
         Objects.requireNonNull(storageIO, "storageIO cannot be null");
         Objects.requireNonNull(file, "file cannot be null");
 
@@ -146,8 +154,18 @@ public final class DefaultTableHandle implements TableHandle {
                             + ") and sparse index (" + sparseIndex.blocks().size() + ")");
         }
 
-        long minSeq = meta != null ? meta.minSeq() : 0L;
-        long maxSeq = meta != null ? meta.maxSeq() : Long.MAX_VALUE;
+        long minSeq;
+        long maxSeq;
+        if (meta != null) {
+            minSeq = meta.minSeq();
+            maxSeq = meta.maxSeq();
+        } else if (footer.totalRecordCount() == 0L) {
+            minSeq = 0L;
+            maxSeq = 0L;
+        } else {
+            minSeq = 0L;
+            maxSeq = Long.MAX_VALUE;
+        }
 
         return new DefaultTableHandle(channel, header, footer, sparseIndex, bloomFilter, minSeq, maxSeq, size);
     }
@@ -215,7 +233,7 @@ public final class DefaultTableHandle implements TableHandle {
     }
 
     @Override
-    public Optional<ByteKey> lastKey() {
+    public Optional<ByteKey> lastKey() throws StorageException {
         if (cachedLastKey != null) {
             return Optional.of(cachedLastKey);
         }
@@ -223,16 +241,20 @@ public final class DefaultTableHandle implements TableHandle {
         if (blocks.isEmpty()) {
             return Optional.empty();
         }
+        BlockMeta lastBlock = blocks.getLast();
+        final List<InternalRecord> records;
         try {
-            BlockMeta lastBlock = blocks.getLast();
-            List<InternalRecord> records = DataBlockDecoder.readAndDecode(channel, lastBlock.blockOffset());
-            if (!records.isEmpty()) {
-                cachedLastKey = records.getLast().key();
-                return Optional.of(cachedLastKey);
-            }
-        } catch (Exception ignored) {
+            records = DataBlockDecoder.readAndDecode(channel, lastBlock.blockOffset());
+        } catch (IOException e) {
+            throw new StorageException(ErrorCode.IO,
+                    "I/O error reading last block of SSTable " + id() + " at offset " + lastBlock.blockOffset(), e);
         }
-        return Optional.of(ByteKey.copyOf(blocks.getLast().firstKey()));
+        if (records.isEmpty()) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Last data block of SSTable " + id() + " contains zero records");
+        }
+        cachedLastKey = records.getLast().key();
+        return Optional.of(cachedLastKey);
     }
 
     public void pin() {
@@ -255,7 +277,7 @@ public final class DefaultTableHandle implements TableHandle {
     }
 
     @Override
-    public List<RangeTombstone> rangeTombstones() {
+    public List<RangeTombstone> rangeTombstones() throws StorageException {
         if (cachedRangeTombstones != null) {
             return cachedRangeTombstones;
         }
@@ -273,7 +295,9 @@ public final class DefaultTableHandle implements TableHandle {
                         }
                     }
                 }
-            } catch (Exception ignored) {
+            } catch (IOException e) {
+                throw new StorageException(ErrorCode.IO,
+                        "I/O error scanning range tombstones for SSTable " + id(), e);
             }
             cachedRangeTombstones = Collections.unmodifiableList(list);
             return cachedRangeTombstones;
@@ -299,7 +323,7 @@ public final class DefaultTableHandle implements TableHandle {
         }
 
         List<BlockMeta> blocks = sparseIndex.blocks();
-        int candidateIndex = findCandidateBlockIndex(key, blocks);
+        int candidateIndex = sparseIndex.findCandidateBlockIndex(key);
         if (candidateIndex < 0) {
             return Optional.empty();
         }
@@ -329,24 +353,6 @@ public final class DefaultTableHandle implements TableHandle {
         return new SingleTableCursor(fromKey, toKey);
     }
 
-    private int findCandidateBlockIndex(ByteKey key, List<BlockMeta> blocks) {
-        int low = 0;
-        int high = blocks.size() - 1;
-        int candidate = -1;
-
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            int cmp = ByteKey.copyOf(blocks.get(mid).firstKey()).compareTo(key);
-            if (cmp <= 0) {
-                candidate = mid;
-                low = mid + 1; // Try to find a later block whose firstKey is still <= key
-            } else {
-                high = mid - 1;
-            }
-        }
-        return candidate;
-    }
-
     private void ensureOpen() throws StorageException {
         if (isClosed()) {
             throw new StorageException(ErrorCode.CLOSED, "TableHandle for tableId " + id() + " is closed");
@@ -362,26 +368,9 @@ public final class DefaultTableHandle implements TableHandle {
 
     private static ByteBuffer readBuffer(ChannelIO channel, long offset, int length) throws StorageException {
         ByteBuffer buf = ByteBuffer.allocate(length).order(ByteOrder.BIG_ENDIAN);
-        readFully(channel, buf, offset);
+        ChannelIOUtils.readFullyStorage(channel, buf, offset, "SSTable read");
         buf.flip();
         return buf;
-    }
-
-    private static void readFully(ChannelIO channel, ByteBuffer buffer, long position) throws StorageException {
-        long currentPos = position;
-        while (buffer.hasRemaining()) {
-            int read;
-            try {
-                read = channel.read(buffer, currentPos);
-            } catch (IOException e) {
-                throw new StorageException(ErrorCode.IO, "I/O error reading SSTable at position " + currentPos, e);
-            }
-            if (read < 0) {
-                throw new StorageException(ErrorCode.CORRUPTION,
-                        "Unexpected EOF reading SSTable at position " + currentPos);
-            }
-            currentPos += read;
-        }
     }
 
     private final class SingleTableCursor implements RecordCursor {
@@ -404,7 +393,7 @@ public final class DefaultTableHandle implements TableHandle {
             } else if (fromKey == null) {
                 this.currentBlockIndex = 0;
             } else {
-                int start = findCandidateBlockIndex(fromKey, blocks);
+                int start = sparseIndex.findCandidateBlockIndex(fromKey);
                 this.currentBlockIndex = Math.max(0, start);
             }
         }

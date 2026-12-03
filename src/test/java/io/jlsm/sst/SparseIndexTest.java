@@ -125,4 +125,33 @@ class SparseIndexTest {
         assertThatThrownBy(() -> new BlockMeta(-1L, 4096, new byte[]{1})).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BlockMeta(0L, 0, new byte[]{1})).isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    @DisplayName("findCandidateBlockIndex locates exact and floor block or -1 before first key")
+    void testFindCandidateBlockIndex() {
+        io.jlsm.internal.model.ByteKey kB = io.jlsm.internal.model.ByteKey.copyOf("b".getBytes(StandardCharsets.UTF_8));
+        io.jlsm.internal.model.ByteKey kD = io.jlsm.internal.model.ByteKey.copyOf("d".getBytes(StandardCharsets.UTF_8));
+        io.jlsm.internal.model.ByteKey kF = io.jlsm.internal.model.ByteKey.copyOf("f".getBytes(StandardCharsets.UTF_8));
+
+        SparseIndex empty = new SparseIndex(List.of());
+        assertThat(empty.findCandidateBlockIndex(kB)).isEqualTo(-1);
+
+        SparseIndex index = new SparseIndex(List.of(
+                new BlockMeta(32L, 4096, kB.bytes()),
+                new BlockMeta(4128L, 4096, kD.bytes()),
+                new BlockMeta(8224L, 4096, kF.bytes())
+        ));
+
+        assertThat(index.findCandidateBlockIndex(io.jlsm.internal.model.ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8))))
+                .isEqualTo(-1);
+        assertThat(index.findCandidateBlockIndex(kB)).isEqualTo(0);
+        assertThat(index.findCandidateBlockIndex(io.jlsm.internal.model.ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8))))
+                .isEqualTo(0);
+        assertThat(index.findCandidateBlockIndex(kD)).isEqualTo(1);
+        assertThat(index.findCandidateBlockIndex(io.jlsm.internal.model.ByteKey.copyOf("e".getBytes(StandardCharsets.UTF_8))))
+                .isEqualTo(1);
+        assertThat(index.findCandidateBlockIndex(kF)).isEqualTo(2);
+        assertThat(index.findCandidateBlockIndex(io.jlsm.internal.model.ByteKey.copyOf("z".getBytes(StandardCharsets.UTF_8))))
+                .isEqualTo(2);
+    }
 }

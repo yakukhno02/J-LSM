@@ -40,8 +40,8 @@ flowchart TD
     end
 
     subgraph Dev2Scope["Зона Dev 2: Disk I/O, SSTable & Compactor"]
-        Worker["StorageWorker (Один фоновий потік)"]
-        ImmMT --> Flusher["SSTableFlusher<br>(Запис Data Blocks 4KB + Index)"]
+        Worker["CompactorWorker (Один фоновий потік)"]
+        ImmMT -->|Синхронний Flush при ротації| Flusher["SSTableFlusher<br>(Запис Data Blocks 4KB + Index)"]
         Flusher --> SSTFiles["SSTable файли (.sst)"]
         Worker --> Compactor["Compactor Engine<br>(K-Way Merge + Dedup)"]
         SSTFiles --> Compactor
@@ -75,9 +75,9 @@ flowchart TD
 
 | Модуль | Пакет | Відповідальний | Вхідні залежності | Що надає назовні |
 | :---- | :---- | :---- | :---- | :---- |
-| **I/O Abstraction** | `io.jlsm.internal.io` | **Dev 2** | `java.nio.channels` | Інтерфейси `StorageIO`, `ChannelIO`, `FaultInjectingStorage` |
-| **Shared Model** | `io.jlsm.internal.model` | **Спільно** | Немає | `ByteKey`, `InternalRecord`, `RecordKind`, `KeyRange` |
-| **MemTable** | `io.jlsm.mem` | **Dev 1** | `internal.model` | Швидка сортована пам'ять, snapshot копії для scan |
+| **I/O Abstraction** | `io.jlsm.internal.io` | **Dev 2** | `java.nio.channels` | Інтерфейси `StorageIO`, `ChannelIO`, `ChannelIOUtils`, `FaultInjectingStorage` |
+| **Shared Model** | `io.jlsm.internal.model` | **Спільно** | Немає | `ByteKey`, `InternalRecord`, `RecordKind`, `KeyRange`, `RangeTombstone` |
+| **MemTable** | `io.jlsm.mem` | **Dev 1** | `internal.model` | Сортована пам'ять `ConcurrentSkipListMap`, MVCC-курсори для scan, діапазонні надгробки |
 | **WriteBatch & Snapshots** | `io.jlsm.api`, `engine`, `mem` | **Dev 1** | `wal`, `mem`, `sst` | Атомарний пакетний запис (WriteBatch) та консистентні знімки (Snapshot, Scope Extension) |
 | **Range Deletes** | `io.jlsm.internal.model`, `mem`, `wal`, `sst`, `merge`, `engine` | **Спільно** | Усі модулі | Інтервальні томбстоуни `RangeTombstone`, бінарні кодеки WAL 0x04 та SSTable 0x02, затінення ключів (Scope Extension) |
 | **WAL Engine** | `io.jlsm.wal` | **Dev 1** | `internal.io`, `model` | Серіалізація кадрів, перевірка CRC32, tail recovery |
@@ -399,6 +399,9 @@ public interface SSTableFlusher {
     // Створює durable .sst файл на диску.  
     // Важливо: Flusher НЕ змінює Manifest і НЕ видаляє WAL! Це робить Dev 1 після завершення.  
     TableMeta build(long fileId, RecordCursor sortedEntries) throws StorageException;  
+
+    // Видаляє створений .sst файл (зокрема при відкаті невдалого split compaction).  
+    default void deleteTableIfExists(long fileId) throws java.io.IOException {}  
 }
 ```
 
@@ -416,10 +419,14 @@ import java.util.Optional;
 
 public interface DiskStorageReader {  
     // Точковий пошук по списку відкритих таблиць. Перемагає запис з максимальним sequence!  
-    Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key) throws StorageException;
+    Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key) throws StorageException;  
+    default Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key, long maxSequence)
+            throws StorageException { return search(pinnedTables, key); }
 
-    // Діапазонний скан по диску з K-way злиттям і дедуплікацією версій  
+    // Діапазонний скан по диску з K-way злиттям і дедуплікацією версій (з фільтром maxSequence та RangeTombstone)  
     RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey) throws StorageException;  
+    default RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey, long maxSequence)
+            throws StorageException { return scanDisk(pinnedTables, fromKey, toKey); }
 }
 ```
 
@@ -582,9 +589,10 @@ sequenceDiagram
     Engine->>Engine: Валідація (key != null, size <= 4063)
     Engine->>Engine: Захопити stateLock
       
-    opt approximateSize + delta > 4MB (Потрібна ротація)
-        Engine->>Engine: rotateMemTable() [Active → Immutable]
-        Engine->>Engine: Запустити фоновий Flush у Worker
+    opt approximateSize + delta >= memTableMaxBytes (Потрібна ротація)
+        Engine->>Engine: rotateMemTable() [Active → Immutable + новий WAL + MANIFEST]
+        Engine->>Engine: flushImmutableMemTable() [Синхронний Flush через SSTableFlusher]
+        Engine->>Engine: scheduleCompaction() [Фонове ущільнення за умови тригера]
     end
 
     Engine->>Engine: seq = ++currentSequence
@@ -602,14 +610,12 @@ sequenceDiagram
 
 1. **Валідація аргументів:** перевірити `key != null`, `value != null` (для put), довжину `key.length + value.length <= 4063`. При порушенні — `IllegalArgumentException`.  
 2. **Захоплення блокування:** `stateLock.lock()`. Перевірити стан `OPEN`.  
-3. **Backpressure перевірка:** обчислити очікуваний розмір MemTable. Якщо розмір перевищує поріг (4 МБ):  
-   * Якщо `ImmutableMemTable != null`, потік блокується на `capacityAvailable.await()` до завершення попереднього flush.  
-   * Заморозити поточну MemTable в ImmutableMemTable.  
-   * Закрити старий WalWriter, призначити йому статус `sealed = true`.  
-   * Зарезервувати новий `fileId`, створити новий `.wal` файл.  
-   * Оновити MANIFEST (додати новий активний WAL).  
-   * Створити нову чисту Active MemTable.  
-   * Відправити задачу на скидання ImmutableMemTable у чергу StorageWorker.  
+3. **Ротація та синхронний Flush:** після запису (або перед ротацією в `checkAndRotateMemTable()`) перевірити очікуваний розмір Active MemTable відносно `memTableMaxBytes` (4 МБ):  
+   * Заморозити поточну Active MemTable в `immutableMemTable`.  
+   * Закрити старий `WalWriter` (статус `sealed = true`), зарезервувати новий `fileId`, створити новий `.wal` файл і закомітити в `MANIFEST`.  
+   * Створити нову порожню Active MemTable.  
+   * **Синхронно** виконати `flushImmutableMemTable()` (через `SSTableFlusher.build`, оновити `MANIFEST`, очистити `immutableMemTable`, видалити запечатаний `.wal`).  
+   * За необхідності викликати `scheduleCompaction()` для запуску ущільнення у фоновому однопотоковому пулі `Compactor` (паралельні записувачі додатково координуються через `MemoryBudgetManager`).  
 4. **Запис у журнал (WAL):** отримати `seq = ++highSequence`. Сформувати бінарний кадр і записати у файл через `ChannelIO.write()`. Якщо обрано `DurabilityMode.SYNC`, викликати `force(false)`.  
 5. **Оновлення пам'яті:** вставити `InternalRecord` у Active MemTable.  
 6. **Звільнення блокування:** `stateLock.unlock()`.
@@ -688,54 +694,52 @@ flowchart TD
 
 ### 5.4 Алгоритм scan(fromKey, toKey) (Dev 1 + Dev 2)
 
-1. **Захоплення Snapshot (Dev 1):**  
-   * Під `stateLock` перевірити стан OPEN та ліміт `maxOpenScans`.  
-   * Зробити ізольовані копії діапазону `[fromKey, toKey)` з Active MemTable та ImmutableMemTable.  
-   * Зафіксувати (pin) поточний список `List<TableHandle>` дискових таблиць (збільшити їх ref-counter).  
+1. **Захоплення MVCC-позиції та pin таблиць (Dev 1):**  
+   * Під `stateLock` перевірити стан `OPEN` та ліміт `maxOpenScans`, зафіксувати `snapshotSeq = highSequence`.  
+   * Відкрити MVCC-курсори `activeMemTable.scan(fromKey, toKey, snapshotSeq)` та (за наявності) `immutableMemTable.scan(fromKey, toKey, snapshotSeq)` поверх `ConcurrentSkipListMap` без повної матеріалізації чи копіювання діапазону.  
+   * Зафіксувати (`pin()`) поточний список `List<TableHandle>` дискових таблиць (збільшити їх ref-counter) та зібрати активні `RangeTombstone`.  
    * Зареєструвати новий `ClosableIterator` у реєстрі відкритих ітераторів.  
 2. **K-Way Merge (Dev 2):**  
-   * Ініціалізувати `PriorityQueue<RecordCursor>` з компаратором:  
-     1. За зростанням key (`Arrays.compareUnsigned`).  
-     2. При однакових ключах — за спаданням sequence (найновіший першим).  
+   * Ініціалізувати `DefaultMergedIterator` (`PriorityQueue<CursorHead>`) з компаратором:  
+     1. За зростанням `key` (`ByteKey` беззнаково).  
+     2. При однакових ключах — за спаданням `sequence` (найновіша версія першою).  
    * Під час кожного виклику `advance()`:  
      * Отримати запис з найменшим ключем.  
-     * Пропустити (дедуплікувати) всі наступні записи з тим самим ключем і меншим sequence.  
-     * Якщо знайдений запис є Tombstone, пропустити його і повторити крок.  
-     * Повернути `Entry(key, value, false)`.  
+     * Пропустити (дедуплікувати) всі наступні записи з тим самим ключем і меншим `sequence`.  
+     * Перевірити затінення активними `RangeTombstone` (`Sequence <= RangeTombstone.sequence`) та фільтрувати точкові Tombstones, повертаючи `Entry(key, value, false)`.  
 3. **Закриття ітератора:**  
-   * При виклику `iterator.close()` або досягненні EOF відпустити pins дискових таблиць (зменшити ref-counter) і видалити ітератор з реєстру.
+   * При виклику `iterator.close()` або досягненні EOF відпустити pins дискових таблиць (`unpin()`) і видалити ітератор з реєстру.
 
 ### 5.5 Алгоритм Flush (Dev 1 + Dev 2)
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Worker as StorageWorker (Dev 1)
+    participant Engine as StorageEngine (Dev 1)
     participant Flusher as SSTableFlusher (Dev 2)
     participant Disk as Диск (.sst.tmp → .sst)
     participant Manifest as ManifestStore (Dev 1)
 
-    Worker->>Worker: Отримати frozenCursor з ImmutableMemTable
-    Worker->>Flusher: build(newFileId, frozenCursor)
+    Engine->>Engine: Отримати frozenCursor з ImmutableMemTable (синхронно при ротації)
+    Engine->>Flusher: build(newFileId, frozenCursor)
       
     loop Формування блоків по 4KB
         Flusher->>Disk: writeBlock(DataBlock 4KB)
         Flusher->>Flusher: Додати запис у SparseIndex (offset, firstKey)
     end
       
+    Flusher->>Disk: writeBloomFilter(BloomFilter)
     Flusher->>Disk: writeIndex(SparseIndex)
     Flusher->>Disk: writeFooter(Footer 40B)
     Flusher->>Disk: channel.force(true)
     Flusher->>Disk: atomicMove(.sst.tmp -> .sst)
     Flusher->>Disk: syncDirectory()
-    Flusher-->>Worker: TableMeta(id, minSeq, maxSeq, records, size)
+    Flusher-->>Engine: TableMeta(id, minSeq, maxSeq, records, size)
       
-    Worker->>Worker: Захопити stateLock
-    Worker->>Manifest: commit(add: newTable, remove: sealedWAL)
-    Worker->>Worker: ImmutableMemTable = null
-    Worker->>Disk: deleteFile(sealedWAL)
-    Worker->>Worker: capacityAvailable.signalAll()
-    Worker->>Worker: Відпустити stateLock
+    Engine->>Manifest: commit(add: newTable, remove: sealedWAL)
+    Engine->>Engine: ImmutableMemTable = null
+    Engine->>Disk: deleteFile(sealedWAL)
+    Engine->>Engine: scheduleCompaction() [за потреби фонове злиття]
 ```
 
 ### 5.6 Алгоритм фонового злиття Compaction (Dev 2 + Dev 1)
@@ -779,6 +783,16 @@ public interface FaultInjector {
     void failOnFsync(boolean shouldFail);  
     void corruptNextWrite(boolean corruptCRC);  
     void setDiskFull(boolean diskFull);  
+    void failOnCreateNew(boolean shouldFail);  
+    void failOnAtomicMove(boolean shouldFail);  
+    void failOnDeleteIfExists(boolean shouldFail);  
+    void failOnSyncDirectory(boolean shouldFail);  
+    void failOnNthIoCall(long callNumber);  
+    long ioCallCount();  
+    void setMaxReadBytesPerCall(int maxBytesPerCall);  
+    void setMaxWriteBytesPerCall(int maxBytesPerCall);  
+    long readCallCount();  
+    long writeCallCount();  
     void reset();  
 }
 ```
@@ -787,12 +801,13 @@ public interface FaultInjector {
 
 | ID тесту | Точка інжекції відмови | Симуляція збою | Очікувана поведінка системи |
 | :---- | :---- | :---- | :---- |
-| **FI-01** | `WalWriter.append` | Обрив запису на середині заголовка (8 байтів з 21) | Після restart база детектує неповний кадр на EOF, успішно обрізає хвіст, попередні записи відновлено. |
-| **FI-02** | `WalWriter.append` | Інверсія 1 біта всередині тіла value закритого логу | При спробі відновлення кидається `CorruptedLogException`. База відмовляється відкриватися на пошкоджених даних. |
-| **FI-03** | `SSTableFlusher.build` | Збій процесу після запису 2-го блоку даних (немає Footer) | Файл `.sst.tmp` ігнорується як сміття під час старту. Дані на 100% відновлюються з WAL-файлу. |
-| **FI-04** | `ManifestStore.commit` | Падіння живлення під час дозапису в MANIFEST | Неповний кадр маніфесту обрізається до попереднього валідного знімка. Стан повертається до консистентного. |
-| **FI-05** | `ChannelIO.force` | Симуляція помилки контролера диска при fsync | Метод `put()` кидає `StorageException(ErrorCode.IO)`. Запис не потрапляє в MemTable у режимі SYNC. |
-| **FI-06** | `Compactor.build` | Падіння процесу перед оновленням маніфесту | Новий файл SST видаляється при перезапуску як orphan. Старі таблиці залишаються активними в маніфесті. |
+| **FI-01** | `WalWriter.append` / `appendBatch` | Обрив запису на середині заголовка чи кадру WAL (Torn Write) | Після restart база детектує неповний кадр на EOF, успішно обрізає хвіст (`truncate`), попередні записи відновлено без часткових батчів. |
+| **FI-02** | `WalWriter.append` | Інверсія 1 біта всередині закритого кадру WAL (Bit Rot) | При спробі відновлення кидається `CorruptedLogException`. База відмовляється відкриватися на пошкоджених даних. |
+| **FI-03** | `SSTableFlusher.build` | Збій процесу під час запису SSTable до запису Footer (`.sst.tmp`) | Файл `.sst.tmp` ігнорується та видаляється під час старту, файл `.sst` не створюється. Дані на 100% відновлюються з WAL-файлу. |
+| **FI-04** | `ManifestStore.commit` | Падіння живлення під час дозапису в `MANIFEST` або після rename SSTable до видалення `.wal` | Неповний кадр маніфесту обрізається до попереднього валідного знімка; паралельні SSTable + WAL дедуплікуються за `sequence`. |
+| **FI-05** | `ChannelIO.force` | Симуляція помилки контролера диска при `fsync` у `DurabilityMode.SYNC` | Метод `put()` кидає `StorageException(ErrorCode.IO)` і відкочує недозаписаний кадр WAL. Запис не потрапляє в MemTable. |
+| **FI-06** | `FaultInjector.setDiskFull` / `Compactor` | Помилка нестачі місця на диску при записі або падіння процесу під час `Compactor.build` / `buildSplit` | `put()` відкидає зміну (`StorageException`) без зміни MemTable; незавершені `.sst.tmp` / розбиті таблиці відкочуються, вхідні SSTables незмінні. |
+| **FI-07** | `DefaultTableHandle` / `ChannelIOUtils` | Пошкодження Header/Footer (`0x4A4C534D`), `SparseIndex`, CRC блоку чи короткі неаварійні `read`/`write` | Пошкоджені структури викликають `StorageException(ErrorCode.CORRUPTION)` без глушення або часткового кешування; короткі I/O (`n < remaining`) прозоро дочитуються/дописуються. |
 
 ## 7. Покроковий план розробки та інтеграції
 

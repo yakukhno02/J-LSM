@@ -4,6 +4,7 @@ import io.jlsm.api.DurabilityMode;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.model.BatchOperation;
 import io.jlsm.internal.model.RecordKind;
 
@@ -55,7 +56,7 @@ public final class DefaultWalWriter implements WalWriter {
         headerBuf.flip();
 
         try {
-            writeFully(channel, headerBuf, 0L);
+            ChannelIOUtils.writeFully(channel, headerBuf, 0L);
             if (durabilityMode == DurabilityMode.SYNC) {
                 channel.force(false);
             }
@@ -192,7 +193,7 @@ public final class DefaultWalWriter implements WalWriter {
         long offsetWritten = writeOffset;
         int totalFrameLen = frameBuf.capacity();
         try {
-            writeFully(channel, frameBuf, offsetWritten);
+            ChannelIOUtils.writeFully(channel, frameBuf, offsetWritten);
             writeOffset += totalFrameLen;
 
             if (durabilityMode == DurabilityMode.SYNC) {
@@ -244,17 +245,6 @@ public final class DefaultWalWriter implements WalWriter {
     private void ensureOpen() throws StorageException {
         if (closed) {
             throw new StorageException(ErrorCode.CLOSED, "WalWriter is closed");
-        }
-    }
-
-    private static void writeFully(ChannelIO channel, ByteBuffer buffer, long position) throws IOException {
-        long currentPos = position;
-        while (buffer.hasRemaining()) {
-            int written = channel.write(buffer, currentPos);
-            if (written < 0) {
-                throw new IOException("Unexpected end of channel while writing WAL data");
-            }
-            currentPos += written;
         }
     }
 }

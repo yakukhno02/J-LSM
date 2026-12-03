@@ -82,6 +82,21 @@ class MemoryBudgetManagerTest {
         DatabaseOptions defaults = DatabaseOptions.defaults();
         long budget = MemoryBudgetManager.calculateEffectiveBudget(defaults);
         assertThat(budget).isGreaterThan(0L);
+        DatabaseOptions smallOpts = DatabaseOptions.defaults()
+                .withMemtableBytes(100_000L)
+                .withMaxSnapshotBytes(100_000L);
+        assertThat(MemoryBudgetManager.calculateEffectiveBudget(smallOpts)).isGreaterThanOrEqualTo(1024L * 1024);
+
+        MemoryBudgetManager mgr = new MemoryBudgetManager(1000L);
+        mgr.update(800L);
+        assertThat(mgr.allocatedBytes()).isEqualTo(800L);
+        assertThat(mgr.isUnderMemoryPressure()).isTrue();
+        mgr.update(-400L);
+        assertThat(mgr.allocatedBytes()).isEqualTo(400L);
+        mgr.update(0L);
+        assertThat(mgr.allocatedBytes()).isEqualTo(400L);
+        mgr.setAllocated(-50L);
+        assertThat(mgr.allocatedBytes()).isZero();
 
         // Invalid budget throws
         assertThatThrownBy(() -> new MemoryBudgetManager(0L))

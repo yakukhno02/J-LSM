@@ -15,7 +15,11 @@ public final class FaultInjectingStorage implements StorageIO, FaultInjector {
     private final AtomicLong remainingBytesBeforeFail = new AtomicLong(-1L);
     private final AtomicLong ioCallCount = new AtomicLong(0L);
     private final AtomicLong failOnNthIoCall = new AtomicLong(-1L);
+    private final AtomicLong readCallCount = new AtomicLong(0L);
+    private final AtomicLong writeCallCount = new AtomicLong(0L);
 
+    private volatile int maxReadBytesPerCall = -1;
+    private volatile int maxWriteBytesPerCall = -1;
     private volatile boolean failOnFsync;
     private volatile boolean corruptNextWrite;
     private volatile boolean diskFull;
@@ -148,10 +152,34 @@ public final class FaultInjectingStorage implements StorageIO, FaultInjector {
     }
 
     @Override
+    public void setMaxReadBytesPerCall(int maxBytesPerCall) {
+        this.maxReadBytesPerCall = maxBytesPerCall > 0 ? maxBytesPerCall : -1;
+    }
+
+    @Override
+    public void setMaxWriteBytesPerCall(int maxBytesPerCall) {
+        this.maxWriteBytesPerCall = maxBytesPerCall > 0 ? maxBytesPerCall : -1;
+    }
+
+    @Override
+    public long readCallCount() {
+        return readCallCount.get();
+    }
+
+    @Override
+    public long writeCallCount() {
+        return writeCallCount.get();
+    }
+
+    @Override
     public void reset() {
         remainingBytesBeforeFail.set(-1L);
         ioCallCount.set(0L);
         failOnNthIoCall.set(-1L);
+        readCallCount.set(0L);
+        writeCallCount.set(0L);
+        maxReadBytesPerCall = -1;
+        maxWriteBytesPerCall = -1;
         failOnFsync = false;
         corruptNextWrite = false;
         diskFull = false;
@@ -159,6 +187,22 @@ public final class FaultInjectingStorage implements StorageIO, FaultInjector {
         failOnAtomicMove = false;
         failOnDeleteIfExists = false;
         failOnSyncDirectory = false;
+    }
+
+    int getMaxReadBytesPerCall() {
+        return maxReadBytesPerCall;
+    }
+
+    int getMaxWriteBytesPerCall() {
+        return maxWriteBytesPerCall;
+    }
+
+    void recordReadCall() {
+        readCallCount.incrementAndGet();
+    }
+
+    void recordWriteCall() {
+        writeCallCount.incrementAndGet();
     }
 
     boolean isDiskFull() {

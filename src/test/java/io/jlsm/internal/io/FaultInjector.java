@@ -11,5 +11,9 @@ public interface FaultInjector {
     void failOnSyncDirectory(boolean shouldFail);
     void failOnNthIoCall(long callNumber);
     long ioCallCount();
+    void setMaxReadBytesPerCall(int maxBytesPerCall);
+    void setMaxWriteBytesPerCall(int maxBytesPerCall);
+    long readCallCount();
+    long writeCallCount();
     void reset();
 }

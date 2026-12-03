@@ -4,6 +4,7 @@ import io.jlsm.api.CorruptedLogException;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
@@ -52,7 +53,7 @@ public final class DefaultWalReader implements WalReader {
             if (size < HEADER_SIZE) {
                 throw new CorruptedLogException(path, 0L, "File size (" + size + ") is smaller than WAL header (32 bytes)");
             }
-            readFully(channel, headerBuf, 0L);
+            ChannelIOUtils.readFully(channel, headerBuf, 0L);
         } catch (IOException e) {
             throw new StorageException(ErrorCode.IO, "Failed to read WAL header from: " + path, e);
         }
@@ -164,17 +165,6 @@ public final class DefaultWalReader implements WalReader {
         }
     }
 
-    private static void readFully(ChannelIO channel, ByteBuffer dst, long position) throws IOException {
-        long currentPos = position;
-        while (dst.hasRemaining()) {
-            int read = channel.read(dst, currentPos);
-            if (read < 0) {
-                throw new IOException("Unexpected EOF while reading WAL");
-            }
-            currentPos += read;
-        }
-    }
-
     private static ByteBuffer readAndVerifyPayload(
             ChannelIO channel,
             Path path,
@@ -189,7 +179,7 @@ public final class DefaultWalReader implements WalReader {
         }
 
         ByteBuffer payloadBuf = ByteBuffer.allocate(payloadLen).order(ByteOrder.BIG_ENDIAN);
-        readFully(channel, payloadBuf, offset + 4);
+        ChannelIOUtils.readFully(channel, payloadBuf, offset + 4);
 
         CRC32 crc32 = new CRC32();
         crc32.update(payloadBuf.array(), 0, payloadLen);
@@ -213,7 +203,7 @@ public final class DefaultWalReader implements WalReader {
         }
 
         ByteBuffer headerBuf = ByteBuffer.allocate(FRAME_HEADER_LEN).order(ByteOrder.BIG_ENDIAN);
-        readFully(channel, headerBuf, offset);
+        ChannelIOUtils.readFully(channel, headerBuf, offset);
         headerBuf.flip();
 
         int storedCrc = headerBuf.getInt();

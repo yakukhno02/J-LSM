@@ -95,9 +95,27 @@ public interface KVDatabase extends AutoCloseable {
      * Атомарне застосування пакета операцій (all-or-nothing).
      */
     void write(WriteBatch batch) throws StorageException;
+
+    /**
+     * Видалення всіх ключів у напіввідкритому діапазоні {@code [fromKey, toKey)}.
+     */
+    void deleteRange(byte[] fromKey, byte[] toKey) throws StorageException;
     
     // Ітератор діапазону [fromKey, toKey) з детермінованим порядком
     ClosableIterator<Entry> scan(byte[] fromKey, byte[] toKey) throws StorageException;
+
+    // Консистентний точковий знімок сховища (MVCC snapshot)
+    Snapshot snapshot() throws StorageException;
+
+    // Онлайн hot-backup сховища в окремий каталог
+    default void backup(Path backupDirectory) throws StorageException {
+        throw new UnsupportedOperationException("Backup not supported");
+    }
+
+    // Поточні метрики стану та продуктивності сховища
+    default StorageMetrics metrics() throws StorageException {
+        return null;
+    }
     
     // Примусовий запис даних на фізичний носій
     void sync() throws StorageException;
@@ -112,9 +130,19 @@ public interface WriteBatch extends AutoCloseable {
     }
     WriteBatch put(byte[] key, byte[] value);
     WriteBatch delete(byte[] key);
+    WriteBatch deleteRange(byte[] fromKey, byte[] toKey);
     int operationCount();
     long byteSize();
+    boolean isEmpty();
     void clear();
+    @Override
+    void close();
+}
+
+public interface Snapshot extends AutoCloseable {
+    byte[] get(byte[] key) throws StorageException;
+    ClosableIterator<Entry> scan(byte[] fromKey, byte[] toKey) throws StorageException;
+    long sequenceNumber();
     @Override
     void close();
 }
@@ -125,7 +153,7 @@ public record Entry(byte[] key, byte[] value, boolean isTombstone) {}
 
 ### 5.2 Внутрішні контракти між шарами
 
-Для паралельної розробки та зручного поєднання модулів створено два основні внутрішні контракти:
+Для паралельної розробки та зручного поєднання модулів створено основні внутрішні контракти:
 
 #### Контракт скидання на диск (Flush Contract):
 
@@ -133,22 +161,29 @@ public record Entry(byte[] key, byte[] value, boolean isTombstone) {}
 
 ```java
 public interface SSTableFlusher {
-    // Приймає відсортовані записи, формує новий файл SSTable і повертає його метадані
-    SSTableMetadata flush(Iterator<Entry> sortedEntries) throws IOException;
+    // Приймає відсортовані записи, формує новий durable .sst файл і повертає його метадані
+    TableMeta build(long fileId, RecordCursor sortedEntries) throws StorageException;
+
+    // Очищення .sst файлу при відкаті часткових результатів (напр. при split compaction)
+    default void deleteTableIfExists(long fileId) throws IOException {}
 }
 ```
 
 #### Контракт читання з диска (Disk Search Contract):
 
-Модулі пам'яті та диска об'єднуються через спільні методи для пошуку окремих ключів або сканування діапазонів:
+Модулі пам'яті та диска об'єднуються через спільні методи для пошуку окремих ключів або сканування діапазонів (включно з MVCC-обмеженням {@code maxSequence}):
 
 ```java
 public interface DiskStorageReader {
-    // Точкове читання: повертає значення або Tombstone, якщо ключ знайдено
-    Optional<Entry> search(byte[] key) throws IOException;
-    
-    // Повертає сортований ітератор по всіх активних SSTables
-    ClosableIterator<Entry> scanDisk(byte[] fromKey, byte[] toKey) throws IOException;
+    // Точкове читання по відкритих таблицях: повертає найновіший запис <= maxSequence
+    Optional<InternalRecord> search(List<TableHandle> tables, ByteKey key) throws StorageException;
+    default Optional<InternalRecord> search(List<TableHandle> tables, ByteKey key, long maxSequence)
+            throws StorageException { return search(tables, key); }
+
+    // Повертає сортований ітератор по всіх активних SSTables із урахуванням RangeTombstone
+    RecordCursor scanDisk(List<TableHandle> tables, ByteKey fromKey, ByteKey toKey) throws StorageException;
+    default RecordCursor scanDisk(List<TableHandle> tables, ByteKey fromKey, ByteKey toKey, long maxSequence)
+            throws StorageException { return scanDisk(tables, fromKey, toKey); }
 }
 ```
 
@@ -160,13 +195,13 @@ public interface DiskStorageReader {
 
 2.  **Вставка в MemTable:** Дані вставляються в активну MemTable (структура ConcurrentSkipListMap або TreeMap з ReadWriteLock) виключно після успішного підтвердження запису у WAL, що гарантує відсутність фантомних записів у RAM при аварії I/O. Ключі впорядковуються за беззнаковим байтовим порядком (Arrays.compareUnsigned).
 
-3.  **Контроль порогу та Flush Trigger:** Оновлюється лічильник зайнятої пам'яті allocatedBytes. Якщо розмір перевищує MEMTABLE_THRESHOLD (4 МБ):
+3.  **Контроль порогу та Flush Trigger:** Оновлюється лічильник зайнятої пам'яті в MemTable. Якщо розмір досягає `memTableMaxBytes` (за замовчуванням 4 МБ):
 
-    - Поточна MemTable позначається як Immutable MemTable.
+    - Поточна Active MemTable заморожується в Immutable MemTable, поточний `.wal` закривається як `sealed`, створюються нова порожня Active MemTable та новий `.wal` файл із фіксацією в `MANIFEST`.
 
-    - Створюється нова порожня Active MemTable та відкривається новий файл .wal.
+    - **Синхронний Flush:** під координацією рушія (`flushImmutableMemTable()`) Immutable MemTable синхронно скидається на диск через `SSTableFlusher.build()` у незмінний `.sst`, після чого оновлюється `MANIFEST` і старий `.wal` видаляється.
 
-    - Запускається фоновий процес скидання (SSTableFlusher).
+    - За досягнення порогу таблиць (або рівнів у `LeveledCompactionPlanner`) у фоновому однопотоковому пулі планується та виконується **фонове ущільнення (Compaction)** через `DefaultCompactor`.
 
 #### 5.4.2 Пакетний запис (write(WriteBatch) — Scope Extension Dev 1)
 
@@ -213,23 +248,23 @@ public interface DiskStorageReader {
 
 4.  Якщо ключ не знайдено в жодному SSTable — повертається null.
 
-#### 5.4.5 Читання діапазону (scan(fromKey, toKey))
+#### 5.4.6 Читання діапазону (scan(fromKey, toKey))
 
-Використовується алгоритм K-way Merge сортованих ітераторів:
+Використовується алгоритм K-way Merge сортованих MVCC-ітераторів без копіювання вмісту MemTable:
 
-1.  Ініціалізуються під-ітератори: subMap з Active MemTable, subMap з Immutable MemTable (якщо існує), та по одному ітератору на кожен SSTable (початковий блок визначається через Sparse Index).
+1.  Під `stateLock` фіксується `readSequence = highSequence`, закріплюються (`pin()`) активні дискові таблиці `TableHandle` та поточні `RangeTombstone`. Ініціалізуються живі MVCC-курсори `activeMemTable.scan(fromKey, toKey, readSequence)`, `immutableMemTable.scan(fromKey, toKey, readSequence)` (якщо наявна) та курсори по дискових таблицях (`DefaultDiskStorageReader.scanDisk(..., readSequence)` — початковий блок визначається бінарним пошуком через `SparseIndex`).
 
-2.  Ітератори об'єднуються в пріоритетну чергу (PriorityQueue / Min-Heap):
+2.  Усі курсори об'єднуються в пріоритетну чергу (`DefaultMergedIterator` / Min-Heap):
 
     - Первинний пріоритет: беззнаковий лексикографічний порядок ключів.
 
-    - Вторинний пріоритет: номер покоління джерела (новіші структури мають перевагу перед старішими).
+    - Вторинний пріоритет: спадний порядок `sequence` (найновіша версія має перевагу).
 
-3.  **Дедуплікація:** якщо вершина купи та наступні ітератори мають однаковий ключ, старіші ітератори просуваються вперед без виведення їхніх значень. Tombstone-записи відфільтровуються.
+3.  **Дедуплікація та фільтрація:** для кожного ключа видається лише версія з найбільшим `sequence`; старіші версії того самого ключа пропускаються. Точкові та діапазонні надгробки (`Tombstone` / `RangeTombstone`) приховують перекриті старіші записи та не повертаються назовні. При закритті (`close()`) відпускаються pins (`unpin()`) усіх дискових таблиць.
 
-#### 5.4.6 Фонове ущільнення (Compaction)
+#### 5.4.7 Фонове ущільнення (Compaction)
 
-Фоновий процес зливає кілька SSTable файлів в один новий файл шляхом потокового K-way merge. Застарілі версії ключів видаляються, а Tombstones остаточно знищуються, якщо об'єднуються всі наявні покоління SSTable.
+Однопотоковий фоновий виконавець (`Compactor`) зливає відібрані планувальником (`SizeTieredCompactionPlanner` або `LeveledCompactionPlanner`) файли SSTable в один чи кілька цільових файлів (`DefaultCompactor.build` / `buildSplit`) шляхом потокового K-way merge. Застарілі версії ключів видаляються, а Tombstones (у т.ч. `RangeTombstone`) остаточно знищуються лише тоді, коли ущільнення охоплює базове (найстаріше) покоління без винятків.
 
 
 ### 5.3 Формати зберігання даних
@@ -317,7 +352,7 @@ public interface DiskStorageReader {
 
 - **R-03 (Torn Batch Crash Recovery — Scope Extension Dev 1):** Симуляція падіння посередині запису кадру `WriteBatch` у WAL. Після рестарту перевіряється, що жоден запис частково записаного батчу не відновлено.
 
-- **R-03 (Пошкодження даних у файлі):** Навмисна зміна байтів у журналі. Система повинна помітити помилку завдяки контрольній сумі, зупинити зчитування пошкоджених даних і повідомити про це.
+- **R-04 (Пошкодження даних у файлі):** Навмисна зміна байтів у журналі чи SSTable. Система повинна помітити помилку завдяки контрольній сумі CRC32, зупинити зчитування пошкоджених даних (`CorruptedLogException` / `StorageException(ErrorCode.CORRUPTION)`) і повідомити про це.
 
 #### L5 — Мутаційне тестування та якість коду
 
@@ -329,27 +364,27 @@ public interface DiskStorageReader {
 
 #### 6.3.1 Архітектурні рішення для симуляції аварій
 
-- **Декоратор файлових операцій (FaultInjectingFileChannel):** Обгортка над FileChannel, яка дозволяє детерміновано симулювати апаратні відмови під час тестів за допомогою методів: failAfterBytesWritten(bytes), failOnSync(), corruptByte(offset), failWithDiskFull().
+- **Декоратор файлових операцій (`FaultInjectingStorage` + `FaultInjectingChannelIO`):** Обгортка над `StorageIO` і `ChannelIO`, що реалізує інтерфейс `FaultInjector` та дозволяє детерміновано симулювати апаратні відмови, часткові короткі передачі даних й обриви живлення: `failAfterBytesWritten(bytes)`, `failOnFsync(shouldFail)`, `corruptNextWrite(corruptCRC)`, `setDiskFull(diskFull)`, `failOnCreateNew`, `failOnAtomicMove`, `failOnDeleteIfExists`, `failOnSyncDirectory`, `failOnNthIoCall`, `setMaxReadBytesPerCall`, `setMaxWriteBytesPerCall`.
 
-- **Атомарний запис SSTable (Shadow Writing):** Нові дискові файли створюються у тимчасових файлах (.sst.tmp). Перейменування у фінальний .sst виконується атомарно (Files.move із ATOMIC_MOVE) лише після запису Footer та виклику force(true). Недописані тимчасові файли очищаються при старті.
+- **Атомарний запис SSTable (Shadow Writing):** Нові дискові файли створюються у тимчасових файлах (`.sst.tmp`). Перейменування у фінальний `.sst` виконується атомарно (`Files.move` із `ATOMIC_MOVE` та fallback при `AtomicMoveNotSupportedException`) лише після запису Footer та виклику `force(true)`, із подальшим `syncDirectory()`. Недописані тимчасові файли очищаються при старті.
 
-- **Ідемпотентність та відновлення WAL (Log Truncation):** Валідація кожного кадру за CRC32. При виявленні обірваного чи пошкодженого кінця файлу RecoveryManager зупиняється на останньому коректному записі та обрізає пошкоджений "хвіст" (channel.truncate()).
+- **Ідемпотентність та відновлення WAL / MANIFEST (Log Truncation):** Валідація кожного кадру за CRC32. При виявленні обірваного чи пошкодженого хвоста файлу відновлення зупиняється на останньому коректному кадрі та обрізає пошкоджений хвіст (`channel.truncate()`), а спільні цикли `ChannelIOUtils.readFully` / `writeFully` гарантують завершення коротких неаварійних I/O.
 
 #### 6.3.2 Матриця тестів стійкості (Fault Injection Matrix)
 
-- **FI-01 (Torn Write у WAL):** Обрив запису посеред кадру WAL. Очікувана поведінка: відновлення всіх попередніх цілісних записів, автоматичне обрізання битого хвоста файлу, продовження нормальної роботи. Захист: валідація CRC32 та truncate.
+- **FI-01 (Torn Write у WAL):** Обрив запису посеред кадру WAL (`WalWriter.append`, включно з частковим записом заголовка чи `WriteBatch`). Очікувана поведінка: відновлення всіх попередніх цілісних записів, автоматичне обрізання битого хвоста файлу, продовження нормальної роботи. Захист: валідація CRC32 та `truncate`.
 
-- **FI-02 (Bit Rot у WAL):** Інверсія байта в записаному фреймі. Очікувана поведінка: розпізнавання пошкодження через розбіжність CRC32, зупинка зчитування з викиданням CorruptedLogException. Захист: контрольна сума CRC32 IEEE 802.3 у кожному кадрі.
+- **FI-02 (Bit Rot у WAL):** Інверсія байта в записаному фреймі всередині WAL. Очікувана поведінка: розпізнавання пошкодження через розбіжність CRC32, зупинка зчитування з викиданням `CorruptedLogException`. Захист: контрольна сума CRC32 IEEE 802.3 у кожному кадрі.
 
-- **FI-03 (Crash під час Flush):** Аварійне переривання під час запису SSTable до запису Footer. Очікувана поведінка: ігнорування та видалення файлу .sst.tmp при рестарті, повне відновлення стану зі збереженого WAL (який видаляється лише після успішного Flush). Захист: тимчасові файли та затримка видалення журналу.
+- **FI-03 (Crash під час Flush):** Аварійне переривання під час запису SSTable до запису Footer (`.sst.tmp`). Очікувана поведінка: ігнорування та видалення файлу `.sst.tmp`, відсутність сироти `.sst`, повне відновлення стану зі збереженого WAL (який видаляється лише після коміту `MANIFEST`). Захист: shadow writing та затримка видалення журналу.
 
-- **FI-04 (Crash між створенням SSTable і видаленням WAL):** Збій одразу після перейменування SSTable, але до видалення старого .wal. Очікувана поведінка: база зчитує і SSTable, і WAL, але завдяки дедуплікації даних стан повністю відповідає еталону без дублювання. Захист: ідемпотентне злиття та дедуплікація записів.
+- **FI-04 (Torn Write / Crash у MANIFEST та між створенням SSTable і видаленням WAL):** Збій під час дозапису в `MANIFEST` або падіння одразу після перейменування SSTable до видалення старого `.wal`. Очікувана поведінка: неповний кадр маніфесту обрізається до останнього валідного знімка; при наявності і SSTable, і WAL система дедуплікує записи за sequence number без втрати або дублювання стану. Захист: CRC32-кадри маніфесту та ідемпотентне злиття.
 
-- **FI-05 (Crash під час Compaction):** Переривання процесу фонового злиття. Очікувана поведінка: видалення незавершеного файлу злиття; вихідні SSTables залишаються незмінними та доступними. Захист: незмінність (immutability) активних SSTable файлів.
+- **FI-05 (Помилка fsync контролера диска):** Відмова `ChannelIO.force()` у `DurabilityMode.SYNC` при `put()`. Очікувана поведінка: метод `put()` повертає `StorageException(ErrorCode.IO)` і відкочує недозаписаний кадр WAL; MemTable залишається незмінною (немає розбіжності RAM та диска). Захист: порядок WAL → MemTable та rollback офсету.
 
-- **FI-06 (Disk Full під час put()):** Симуляція відсутності місця на диску під час запису у WAL. Очікувана поведінка: метод put() повертає StorageException, MemTable залишається незмінною, розбіжність між RAM та диском не виникає. Захист: збереження в пам'ять лише після успішного запису на диск.
+- **FI-06 (Disk Full під час запису або Crash під час Compaction):** Симуляція нестачі місця на диску при `put()` або аварійного збою під час `Compactor.build()` / `buildSplit()`. Очікувана поведінка: `put()` кидає `StorageException` без зміни MemTable; при провалі ущільнення тимчасові й частково створені таблиці видаляються, а вхідні SSTables та pre-failure стан залишаються незмінними. Захист: незмінність (immutability) активних SSTable файлів та rollback створених артефактів.
 
-- **FI-07 (Пошкодження Footer або Sparse Index):** Пошкодження Magic Number (0x4A4C534D) у Footer. Очікувана поведінка: SSTable маркується як невалідний, запобігаючи читанню некоректних даних. Захист: перевірка магічного числа та розміру Footer (40 байтів).
+- **FI-07 (Пошкодження структур SSTable та часткові неаварійні I/O):** Пошкодження Header/Footer (Magic `0x4A4C534D`), Sparse Index або CRC32 блоку даних викликає `StorageException(ErrorCode.CORRUPTION)` без глушення помилок чи кешування неповних даних (`lastKey`, `rangeTombstones`), а короткі неаварійні `read`/`write` (`n < remaining`) прозоро дочитуються/дописуються через `ChannelIOUtils`.
 
 ## 7. Наскрізні інженерні аспекти
 
@@ -361,9 +396,9 @@ public interface DiskStorageReader {
 
 `RAM_total <= RAM_ActiveMemTable + RAM_ImmutableMemTable + RAM_SparseIndex + RAM_IO_Buffers + RAM_MergeHeap`
 
-- **Active MemTable:** до 4 МБ (налаштовуваний ліміт). Облік розміру ключів, значень та об'єктного оверхеду вузлів дерева.
+- **Active MemTable:** до 4 МБ (налаштовуваний ліміт `memTableMaxBytes`). Облік розміру ключів, значень та об'єктного оверхеду вузлів дерева.
 
-- **Immutable MemTable:** до 4 МБ (максимум одна таблиця). Застосовується механізм зворотного тиску (Backpressure): якщо фоновий потік Flush не встиг скинути таблицю на диск до моменту повторного заповнення Active MemTable, нові операції put() тимчасово блокуються, унеможливлюючи витік пам'яті.
+- **Immutable MemTable:** до 4 МБ (максимум одна таблиця). При заповненні Active MemTable виконується ротація і синхронний Flush (`flushImmutableMemTable()`), а `MemoryBudgetManager` застосовує механізм зворотного тиску (Backpressure) на бюджеті пам'яті для паралельних записів, запобігаючи неконтрольованому зростанню купи.
 
 - **Sparse Index:** близько 10-15 МБ на 1 ГБ дискових даних. Зберігається лише 1 покажчик (Offset, BlockSize, FirstKey) на кожні 4 КБ даних.
 
@@ -373,11 +408,11 @@ public interface DiskStorageReader {
 
 #### 7.1.2 Методика верифікації та перевірки обмежень пам'яті
 
-1.  **JVM Heap Constraint Tests (-Xmx):** Виділений набір тестів запускається у форкнутому процесі JVM із жорстким обмеженням пам'яті: -Xmx32m -Xms32m. У сховище записується від 100 до 500 МБ даних із паралельним повним скануванням. Успішне проходження без OutOfMemoryError підтверджує дотримання стелі пам'яті.
+1.  **JVM Heap Constraint Test (`MemoryConstraintTest`, `-Xmx32m`):** Виділений тест запускається у форкнутому процесі JVM із жорстким обмеженням купи `-Xmx32m`. У сховище записується потік даних обсягом 500 МБ, після чого БД повторно відкривається і верифікується без `OutOfMemoryError`.
 
-2.  **Верифікація зворотного тиску (Backpressure Assertion):** Мок-тест штучно блокує запис на диск під час Flush і перевіряє, що після заповнення другої таблиці клієнтський потік блокується, а сумарна кількість таблиць у RAM суворо не перевищує 2.
+2.  **Верифікація зворотного тиску та бюджету RAM (`MemoryBudgetManagerTest`):** Багатопотоковий модульний тест перевіряє, що при перевищенні високого порогу бюджету пам'яті (`high watermark`) нові виклики `acquire()` коректно блокуються до звільнення пам'яті (`release()`), а також коректно обробляються переривання та закриття бюджету.
 
-3.  **Моніторинг пам'яті під навантаженням:** Використання ManagementFactory.getMemoryMXBean() під час навантажувальних тестів для контролю стабільності розміру купи після проходження Garbage Collection.
+3.  **Навантажувальна перевірка під конкурентністю (`EngineConcurrencyStressTest`):** Паралельні потоки виконують конкурентні `put`/`get`/`delete`/`scan`, ротації MemTable і фоновий compaction без `OutOfMemoryError`, втрати записів чи взаємного блокування.
 
 ### 7.2 Детермінізм та безпека I/O
 

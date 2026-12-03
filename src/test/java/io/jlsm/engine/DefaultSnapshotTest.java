@@ -115,7 +115,30 @@ class DefaultSnapshotTest {
         );
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            // Write records to force flushes
+            // Write records to force Flush 1, capture Snapshot BEFORE Flush 2 (whose table minSeq > snap.seq)
+            for (int i = 0; i < 10; i++) {
+                db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
+            }
+            ((DefaultStorageEngine) db).rotateMemTable();
+            ((DefaultStorageEngine) db).flushImmutableMemTable();
+
+            try (Snapshot earlySnap = db.snapshot()) {
+                for (int i = 10; i < 20; i++) {
+                    db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_after_%03d", i)));
+                }
+                ((DefaultStorageEngine) db).rotateMemTable();
+                ((DefaultStorageEngine) db).flushImmutableMemTable();
+
+                List<String> earlyKeys = new ArrayList<>();
+                try (ClosableIterator<Entry> it = earlySnap.scan(null, null)) {
+                    while (it.hasNext()) {
+                        earlyKeys.add(asString(it.next().key()));
+                    }
+                }
+                assertThat(earlyKeys).hasSize(10).doesNotContain("k_010", "k_019");
+            }
+
+            // Write remaining records to force further flushes
             for (int i = 0; i < 20; i++) {
                 db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
             }

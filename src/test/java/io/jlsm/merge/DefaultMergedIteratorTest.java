@@ -35,6 +35,78 @@ class DefaultMergedIteratorTest {
     }
 
     @Test
+    @DisplayName("Handles null inputs, cursor current/close edge cases, exception suppression, and tie-breaking")
+    void testEdgeCasesNullsCloseSuppressionAndTieBreak() throws Exception {
+        assertThatThrownBy(() -> new DefaultMergedIterator(null, false)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new DefaultMergedIterator(List.of(), false, null)).isInstanceOf(NullPointerException.class);
+
+        RecordCursor valid = new ListRecordCursor(List.of(put("k", "v1", 5L)));
+        java.util.List<RecordCursor> withNull = new java.util.ArrayList<>();
+        withNull.add(valid);
+        withNull.add(null);
+        DefaultMergedIterator iter = new DefaultMergedIterator(withNull, false);
+        assertThatThrownBy(iter::current).isInstanceOf(IllegalStateException.class);
+        assertThat(iter.advance()).isTrue();
+        assertThat(iter.current()).isEqualTo(put("k", "v1", 5L));
+        assertThat(iter.advance()).isFalse();
+        assertThatThrownBy(iter::current).isInstanceOf(IllegalStateException.class);
+        iter.close();
+        iter.close(); // idempotent close
+        assertThatThrownBy(iter::advance).isInstanceOf(io.jlsm.api.StorageException.class);
+        assertThatThrownBy(iter::current).isInstanceOf(IllegalStateException.class);
+
+        // Close suppresses multiple StorageExceptions and RuntimeExceptions
+        RecordCursor failStorage1 = failingCloseCursor(new io.jlsm.api.StorageException(io.jlsm.api.ErrorCode.IO, "s1"));
+        RecordCursor failStorage2 = failingCloseCursor(new io.jlsm.api.StorageException(io.jlsm.api.ErrorCode.CORRUPTION, "s2"));
+        RecordCursor failRuntime1 = failingRuntimeCloseCursor(new IllegalStateException("r1"));
+        RecordCursor failRuntime2 = failingRuntimeCloseCursor(new IllegalStateException("r2"));
+
+        DefaultMergedIterator m1 = new DefaultMergedIterator(List.of(failStorage1, failStorage2, failRuntime1), false);
+        assertThatThrownBy(m1::close)
+                .isInstanceOf(io.jlsm.api.StorageException.class)
+                .hasMessageContaining("s1")
+                .satisfies(e -> assertThat(e.getSuppressed()).hasSize(2));
+
+        DefaultMergedIterator m2 = new DefaultMergedIterator(List.of(failRuntime1, failRuntime2), false);
+        assertThatThrownBy(m2::close)
+                .isInstanceOf(io.jlsm.api.StorageException.class)
+                .hasMessageContaining("Error closing input cursor")
+                .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
+
+        // Equal key & equal sequence tie-breaker chooses lower cursor index
+        RecordCursor c0 = new ListRecordCursor(List.of(put("tie", "first", 10L)));
+        RecordCursor c1 = new ListRecordCursor(List.of(put("tie", "second", 10L)));
+        try (DefaultMergedIterator tieIter = new DefaultMergedIterator(List.of(c0, c1), false)) {
+            assertThat(tieIter.advance()).isTrue();
+            assertThat(new String(tieIter.current().value(), StandardCharsets.UTF_8)).isEqualTo("first");
+            assertThat(tieIter.advance()).isFalse();
+        }
+        RecordCursor c1b = new ListRecordCursor(List.of(put("tie", "second", 10L)));
+        RecordCursor c0b = new ListRecordCursor(List.of(put("tie", "first", 10L)));
+        try (DefaultMergedIterator tieIterRev = new DefaultMergedIterator(List.of(c1b, c0b), false)) {
+            assertThat(tieIterRev.advance()).isTrue();
+            assertThat(new String(tieIterRev.current().value(), StandardCharsets.UTF_8)).isEqualTo("second");
+            assertThat(tieIterRev.advance()).isFalse();
+        }
+    }
+
+    private static RecordCursor failingCloseCursor(io.jlsm.api.StorageException ex) {
+        return new RecordCursor() {
+            @Override public boolean advance() { return false; }
+            @Override public InternalRecord current() { throw new IllegalStateException(); }
+            @Override public void close() throws io.jlsm.api.StorageException { throw ex; }
+        };
+    }
+
+    private static RecordCursor failingRuntimeCloseCursor(RuntimeException ex) {
+        return new RecordCursor() {
+            @Override public boolean advance() { return false; }
+            @Override public InternalRecord current() { throw new IllegalStateException(); }
+            @Override public void close() { throw ex; }
+        };
+    }
+
+    @Test
     @DisplayName("Merges multiple cursors in lexicographical key order and deduplicates identical keys")
     void testMergeAndDeduplicate() throws Exception {
         // Stream 1: (apple, 10), (cherry, 5)

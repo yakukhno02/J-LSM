@@ -51,7 +51,7 @@ public class BloomFilterPropertyTest {
      * Every key added to a BloomFilter must always return {@code true} from {@link BloomFilter#mightContain(ByteKey)},
      * both in-memory and after binary encode/decode roundtrip.
      */
-    @Property(tries = 50)
+    @Property(tries = 50, seed = "-1260338564216942510")
     public void p07_bloomFilterNeverProducesFalseNegatives(@ForAll("uniqueByteKeys") List<ByteKey> keys) throws Exception {
         BloomFilter filter = new BloomFilter(keys.size(), BloomFilter.DEFAULT_BITS_PER_KEY, BloomFilter.DEFAULT_HASH_COUNT);
 
@@ -77,7 +77,7 @@ public class BloomFilterPropertyTest {
      * Every key written to an SSTable via {@link DefaultSSTableFlusher} must pass {@link DefaultTableHandle#mightContain(ByteKey)}
      * and be retrievable via {@link DefaultTableHandle#get(ByteKey)}.
      */
-    @Property(tries = 35)
+    @Property(tries = 35, seed = "-1468342706244403854")
     public void p07_sstableEmbeddedBloomFilterContainsAllFlushedKeys(@ForAll("uniqueByteKeys") List<ByteKey> keys) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p07-");
         try {

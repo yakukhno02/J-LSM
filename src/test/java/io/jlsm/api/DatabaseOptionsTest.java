@@ -61,5 +61,8 @@ class DatabaseOptionsTest {
         assertThat(d.maxSnapshotBytes()).isEqualTo(2048L);
         assertThat(d.maxIndexBytes()).isEqualTo(4096L);
         assertThat(d.maxLiveTables()).isEqualTo(20);
+        assertThat(d.isSyncDurability()).isFalse();
+        assertThat(DatabaseOptions.defaults().isSyncDurability()).isTrue();
+        assertThat(d.totalEstimatedMemoryUsage()).isEqualTo(1024L * 2 + 2048L + 4096L);
     }
 }

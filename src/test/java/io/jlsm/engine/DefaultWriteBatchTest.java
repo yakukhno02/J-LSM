@@ -36,16 +36,17 @@ class DefaultWriteBatchTest {
     @DisplayName("Batch preserves sequential order of puts and deletes")
     void testOrderPreservation() {
         try (DefaultWriteBatch batch = new DefaultWriteBatch()) {
-            batch.put(bytes("key1"), bytes("value1"));
-            batch.delete(bytes("key1"));
-            batch.put(bytes("key2"), bytes("value2"));
+            assertThat(batch.put(bytes("key1"), bytes("value1"))).isSameAs(batch);
+            assertThat(batch.delete(bytes("key1"))).isSameAs(batch);
+            assertThat(batch.deleteRange(bytes("a"), bytes("c"))).isSameAs(batch);
+            assertThat(batch.put(bytes("key2"), bytes("value2"))).isSameAs(batch);
 
             assertThat(batch.isEmpty()).isFalse();
-            assertThat(batch.operationCount()).isEqualTo(3);
+            assertThat(batch.operationCount()).isEqualTo(4);
             assertThat(batch.byteSize()).isGreaterThan(0L);
 
             List<BatchOperation> ops = batch.operations();
-            assertThat(ops).hasSize(3);
+            assertThat(ops).hasSize(4);
 
             assertThat(ops.get(0).kind()).isEqualTo(RecordKind.PUT);
             assertThat(asString(ops.get(0).key())).isEqualTo("key1");
@@ -55,9 +56,13 @@ class DefaultWriteBatchTest {
             assertThat(asString(ops.get(1).key())).isEqualTo("key1");
             assertThat(ops.get(1).value()).isNull();
 
-            assertThat(ops.get(2).kind()).isEqualTo(RecordKind.PUT);
-            assertThat(asString(ops.get(2).key())).isEqualTo("key2");
-            assertThat(asString(ops.get(2).value())).isEqualTo("value2");
+            assertThat(ops.get(2).kind()).isEqualTo(RecordKind.RANGE_DELETE);
+            assertThat(asString(ops.get(2).key())).isEqualTo("a");
+            assertThat(asString(ops.get(2).value())).isEqualTo("c");
+
+            assertThat(ops.get(3).kind()).isEqualTo(RecordKind.PUT);
+            assertThat(asString(ops.get(3).key())).isEqualTo("key2");
+            assertThat(asString(ops.get(3).value())).isEqualTo("value2");
         }
     }
 
@@ -134,10 +139,13 @@ class DefaultWriteBatchTest {
         WriteBatch batch = WriteBatch.create();
         batch.put(bytes("k"), bytes("v"));
         batch.close();
+        batch.close(); // idempotent
 
         assertThatThrownBy(() -> batch.put(bytes("k2"), bytes("v2")))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> batch.delete(bytes("k2")))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> batch.deleteRange(bytes("a"), bytes("b")))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(batch::operationCount)
                 .isInstanceOf(IllegalStateException.class);
@@ -146,6 +154,8 @@ class DefaultWriteBatchTest {
         assertThatThrownBy(batch::isEmpty)
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(batch::clear)
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(((DefaultWriteBatch) batch)::operations)
                 .isInstanceOf(IllegalStateException.class);
     }
 }

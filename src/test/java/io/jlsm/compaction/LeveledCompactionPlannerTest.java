@@ -132,8 +132,80 @@ class LeveledCompactionPlannerTest {
         assertThat(planner.plan(List.of())).isEmpty();
 
         assertThatThrownBy(() -> planner.planFullCompaction(null)).isInstanceOf(NullPointerException.class);
+        LeveledCompactionPlanner minValid = new LeveledCompactionPlanner(2, 1L, 2, 2, 1L);
+        assertThat(minValid.levelMultiplier()).isEqualTo(2);
+        assertThat(minValid.maxLevels()).isEqualTo(2);
+        assertThat(minValid.targetFileSizeBytes()).isEqualTo(1L);
+        minValid.assignLevel(0L, 0);
+        minValid.assignLevel(1L, 1);
+        assertThat(minValid.levelOf(stubTable(0L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(0);
+        assertThat(minValid.levelOf(stubTable(1L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(1);
+        assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 1, 3, 100L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 2, 1, 100L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 2, 3, 0L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> minValid.assignLevel(-1L, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> minValid.assignLevel(1L, 2)).isInstanceOf(IllegalArgumentException.class);
+
+        // Unbounded keys (firstKey/lastKey empty) and deeper non-selected level table force retainTombstones=true
+        TableHandle noKeysL0_1 = stubTable(201L, 1L, 5L, 2L, 4000L, null, null);
+        TableHandle noKeysL0_2 = stubTable(202L, 6L, 10L, 2L, 4000L, null, null);
+        TableHandle noKeysL1 = stubTable(203L, 11L, 15L, 2L, 4000L, null, null);
+        TableHandle deeperL2 = stubTable(204L, 16L, 20L, 2L, 4000L, "z", "zz");
+        planner.assignLevel(203L, 1);
+        planner.assignLevel(204L, 2);
+        Optional<CompactionPlan> unboundedPlan = planner.plan(List.of(
+                noKeysL0_1, noKeysL0_2,
+                stubTable(205L, 21L, 25L, 2L, 4000L, null, null),
+                stubTable(206L, 26L, 30L, 2L, 4000L, null, null),
+                noKeysL1, deeperL2));
+        assertThat(unboundedPlan).isPresent();
+        assertThat(unboundedPlan.get().selectedTables()).contains(noKeysL1);
+        assertThat(unboundedPlan.get().includesBaseGeneration()).isFalse();
+        assertThat(unboundedPlan.get().retainTombstones()).isTrue();
+
+        // Also test when L0 keys ARE bounded, one L1 table has null keys (overlaps=true), and L2 blocks base purge
+        TableHandle boundedL0_1 = stubTable(301L, 1L, 5L, 2L, 4000L, "a", "b");
+        TableHandle boundedL0_2 = stubTable(302L, 6L, 10L, 2L, 4000L, "c", "d");
+        TableHandle boundedL0_3 = stubTable(303L, 11L, 15L, 2L, 4000L, "e", "f");
+        TableHandle boundedL0_4 = stubTable(304L, 16L, 20L, 2L, 4000L, "g", "h");
+        TableHandle partialNoKeysL1 = stubTable(305L, 21L, 25L, 2L, 4000L, "a", null);
+        TableHandle deepL5 = stubTable(306L, 26L, 30L, 2L, 4000L, "x", "z");
+        planner.assignLevel(305L, 1);
+        planner.assignLevel(306L, 5);
+        Optional<CompactionPlan> l2Plan = planner.plan(List.of(
+                boundedL0_1, boundedL0_2, boundedL0_3, boundedL0_4, partialNoKeysL1, deepL5));
+        assertThat(l2Plan).isPresent();
+        assertThat(l2Plan.get().selectedTables()).contains(partialNoKeysL1);
+        assertThat(l2Plan.get().includesBaseGeneration()).isFalse();
+
         assertThatThrownBy(() -> planner.planFullCompaction(nullList)).isInstanceOf(NullPointerException.class);
         assertThat(planner.planFullCompaction(List.of())).isEmpty();
+
+        TableHandle failingLastKey = new TableHandle() {
+            @Override public long id() { return 999L; }
+            @Override public long minSequence() { return 1L; }
+            @Override public long maxSequence() { return 1L; }
+            @Override public long recordCount() { return 1L; }
+            @Override public long fileSize() { return 4096L; }
+            @Override public void pin() {}
+            @Override public void unpin() {}
+            @Override public boolean isClosed() { return false; }
+            @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { throw new UnsupportedOperationException(); }
+            @Override public Optional<ByteKey> firstKey() { return Optional.of(ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8))); }
+            @Override public Optional<ByteKey> lastKey() throws io.jlsm.api.StorageException {
+                throw new io.jlsm.api.StorageException(io.jlsm.api.ErrorCode.CORRUPTION, "corrupt last block");
+            }
+            @Override public void close() {}
+        };
+        List<TableHandle> l0Failing = List.of(
+                stubTable(1L, 1L, 1L, 1L, 4096L, "a", "b"),
+                stubTable(2L, 2L, 2L, 1L, 4096L, "c", "d"),
+                stubTable(3L, 3L, 3L, 1L, 4096L, "e", "f"),
+                failingLastKey);
+        assertThatThrownBy(() -> planner.plan(l0Failing))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCauseInstanceOf(io.jlsm.api.StorageException.class);
     }
 
     @Test
