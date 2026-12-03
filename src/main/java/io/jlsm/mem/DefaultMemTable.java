@@ -9,11 +9,9 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -45,7 +43,7 @@ public final class DefaultMemTable implements MemTable {
     }
 
     @Override
-    public long insert(ByteKey key, InternalRecord record) {
+    public synchronized long insert(ByteKey key, InternalRecord record) {
         Objects.requireNonNull(key, "key cannot be null");
         Objects.requireNonNull(record, "record cannot be null");
 
@@ -57,11 +55,16 @@ public final class DefaultMemTable implements MemTable {
         }
 
         long recordBytes = calculateRecordBytes(key, record);
+        // Record previous version in historyMap before map.put swaps it so concurrent snapshot
+        // readers scanning map -> historyMap never miss an overwritten entry.
+        InternalRecord existing = map.get(key);
+        if (existing != null) {
+            historyMap.put(new InternalKey(key, existing.sequence()), existing);
+        }
         InternalRecord oldRecord = map.put(key, record);
 
         long deltaBytes;
         if (oldRecord != null) {
-            historyMap.put(new InternalKey(key, oldRecord.sequence()), oldRecord);
             long oldBytes = calculateRecordBytes(key, oldRecord);
             deltaBytes = recordBytes - oldBytes;
         } else {
@@ -126,26 +129,21 @@ public final class DefaultMemTable implements MemTable {
 
     @Override
     public RecordCursor scan(ByteKey fromKey, ByteKey toKey, long maxSequence) {
-        if (fromKey != null && toKey != null && fromKey.compareTo(toKey) > 0) {
+        if (fromKey != null && toKey != null && fromKey.compareTo(toKey) >= 0) {
             return new EmptyRecordCursor();
         }
 
         ConcurrentNavigableMap<ByteKey, InternalRecord> keyView = rangeView(map, fromKey, toKey);
-        NavigableSet<ByteKey> allKeys = new TreeSet<>(keyView.keySet());
+        List<InternalRecord.RangeDelete> matchingRangeDeletes = collectMatchingRangeDeletes(fromKey, toKey, maxSequence);
+        return new StreamingMemTableCursor(keyView.entrySet().iterator(), matchingRangeDeletes, maxSequence);
+    }
 
-        if (!historyMap.isEmpty()) {
-            InternalKey historyFrom = fromKey != null ? new InternalKey(fromKey, Long.MAX_VALUE) : null;
-            InternalKey historyTo = toKey != null ? new InternalKey(toKey, Long.MAX_VALUE) : null;
-            for (InternalKey ik : rangeView(historyMap, historyFrom, historyTo).keySet()) {
-                allKeys.add(ik.key());
-            }
+    private List<InternalRecord.RangeDelete> collectMatchingRangeDeletes(
+            ByteKey fromKey, ByteKey toKey, long maxSequence) {
+        if (rangeTombstones.isEmpty()) {
+            return List.of();
         }
-
-        List<InternalRecord> result = new ArrayList<>();
-        for (ByteKey k : allKeys) {
-            get(k, maxSequence).ifPresent(result::add);
-        }
-
+        List<InternalRecord.RangeDelete> matched = new ArrayList<>();
         for (InternalRecord.RangeDelete rd : rangeTombstones) {
             if (rd.sequence() <= maxSequence) {
                 if (fromKey != null && rd.toKey().compareTo(fromKey) <= 0) {
@@ -154,17 +152,16 @@ public final class DefaultMemTable implements MemTable {
                 if (toKey != null && rd.fromKey().compareTo(toKey) >= 0) {
                     continue;
                 }
-                result.add(rd);
+                matched.add(rd);
             }
         }
-
-        result.sort((r1, r2) -> {
-            int cmp = r1.key().compareTo(r2.key());
-            if (cmp != 0) return cmp;
-            return Long.compare(r2.sequence(), r1.sequence());
-        });
-
-        return new MemTableRecordCursor(result.iterator());
+        if (matched.size() > 1) {
+            matched.sort((r1, r2) -> {
+                int cmp = r1.key().compareTo(r2.key());
+                return cmp != 0 ? cmp : Long.compare(r2.sequence(), r1.sequence());
+            });
+        }
+        return matched;
     }
 
     @Override
@@ -232,13 +229,45 @@ public final class DefaultMemTable implements MemTable {
         }
     }
 
-    private static final class MemTableRecordCursor implements RecordCursor {
-        private final Iterator<InternalRecord> iterator;
+    private final class StreamingMemTableCursor implements RecordCursor {
+        private final Iterator<Map.Entry<ByteKey, InternalRecord>> mapIterator;
+        private final Iterator<InternalRecord.RangeDelete> rangeDeleteIterator;
+        private final long maxSequence;
+        private InternalRecord nextPointRecord;
+        private InternalRecord.RangeDelete nextRangeDelete;
         private InternalRecord currentRecord;
         private boolean closed;
 
-        private MemTableRecordCursor(Iterator<InternalRecord> iterator) {
-            this.iterator = iterator;
+        private StreamingMemTableCursor(
+                Iterator<Map.Entry<ByteKey, InternalRecord>> mapIterator,
+                List<InternalRecord.RangeDelete> matchingRangeDeletes,
+                long maxSequence
+        ) {
+            this.mapIterator = mapIterator;
+            this.rangeDeleteIterator = matchingRangeDeletes.iterator();
+            this.maxSequence = maxSequence;
+            advancePoint();
+            advanceRangeDelete();
+        }
+
+        private void advancePoint() {
+            nextPointRecord = null;
+            while (mapIterator.hasNext()) {
+                Map.Entry<ByteKey, InternalRecord> entry = mapIterator.next();
+                ByteKey k = entry.getKey();
+                InternalRecord latest = entry.getValue();
+                Optional<InternalRecord> resolved = (latest.sequence() <= maxSequence && rangeTombstones.isEmpty())
+                        ? Optional.of(latest)
+                        : get(k, maxSequence);
+                if (resolved.isPresent()) {
+                    nextPointRecord = resolved.get();
+                    return;
+                }
+            }
+        }
+
+        private void advanceRangeDelete() {
+            nextRangeDelete = rangeDeleteIterator.hasNext() ? rangeDeleteIterator.next() : null;
         }
 
         @Override
@@ -247,12 +276,29 @@ public final class DefaultMemTable implements MemTable {
                 currentRecord = null;
                 return false;
             }
-            if (iterator.hasNext()) {
-                currentRecord = iterator.next();
+            if (nextPointRecord == null && nextRangeDelete == null) {
+                currentRecord = null;
+                return false;
+            }
+            if (nextRangeDelete == null) {
+                currentRecord = nextPointRecord;
+                advancePoint();
                 return true;
             }
-            currentRecord = null;
-            return false;
+            if (nextPointRecord == null) {
+                currentRecord = nextRangeDelete;
+                advanceRangeDelete();
+                return true;
+            }
+            int cmp = nextPointRecord.key().compareTo(nextRangeDelete.key());
+            if (cmp < 0 || (cmp == 0 && nextPointRecord.sequence() >= nextRangeDelete.sequence())) {
+                currentRecord = nextPointRecord;
+                advancePoint();
+            } else {
+                currentRecord = nextRangeDelete;
+                advanceRangeDelete();
+            }
+            return true;
         }
 
         @Override
@@ -267,6 +313,8 @@ public final class DefaultMemTable implements MemTable {
         public void close() {
             closed = true;
             currentRecord = null;
+            nextPointRecord = null;
+            nextRangeDelete = null;
         }
     }
 

@@ -158,4 +158,28 @@ class DefaultWriteBatchTest {
         assertThatThrownBy(((DefaultWriteBatch) batch)::operations)
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    @DisplayName("WriteBatch deleteRange compares keys using unsigned byte order end-to-end")
+    void testWriteBatchUnsignedRangeDeleteEndToEnd(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        byte[] k01 = new byte[]{0x01};
+        byte[] k7f = new byte[]{0x7f};
+        byte[] k80 = new byte[]{(byte) 0x80};
+        byte[] kff = new byte[]{(byte) 0xff};
+
+        try (io.jlsm.api.KVDatabase db = io.jlsm.api.KVDatabase.open(dir, io.jlsm.api.DatabaseOptions.defaults());
+             WriteBatch batch = WriteBatch.create()) {
+            batch.put(k01, bytes("v01"))
+                    .put(k7f, bytes("v7f"))
+                    .put(k80, bytes("v80"))
+                    .put(kff, bytes("vff"))
+                    .deleteRange(k01, k80);
+            db.write(batch);
+
+            assertThat(db.get(k01)).isNull();
+            assertThat(db.get(k7f)).isNull();
+            assertThat(db.get(k80)).isEqualTo(bytes("v80"));
+            assertThat(db.get(kff)).isEqualTo(bytes("vff"));
+        }
+    }
 }

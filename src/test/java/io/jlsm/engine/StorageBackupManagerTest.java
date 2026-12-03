@@ -121,4 +121,33 @@ class StorageBackupManagerTest {
         // deleteBackup on non-existent directory returns false
         assertThat(manager.deleteBackup(tempDir.resolve("non-existent-backup"))).isFalse();
     }
+
+    @Test
+    @DisplayName("Backup and verification stream multi-block (>4KB) SSTables cleanly")
+    void testBackupMultiBlockSstStreamingCrc(@TempDir Path tempDir) throws Exception {
+        Path dbDir = tempDir.resolve("db-large");
+        Path backupDir = tempDir.resolve("backup-large");
+        Path restoreDir = tempDir.resolve("restore-large");
+
+        DatabaseOptions opts = DatabaseOptions.defaults()
+                .withDurabilityMode(io.jlsm.api.DurabilityMode.BUFFERED)
+                .withMemtableBytes(64L * 1024);
+        try (KVDatabase db = KVDatabase.open(dbDir, opts)) {
+            for (int i = 0; i < 80; i++) {
+                db.put(bytes(String.format("bk-%04d", i)), bytes("payload-" + "B".repeat(200)));
+            }
+            ((DefaultStorageEngine) db).rotateMemTable();
+            ((DefaultStorageEngine) db).flushImmutableMemTable();
+        }
+
+        StorageBackupManager manager = new StorageBackupManager();
+        StorageBackupManager.BackupInfo info = manager.createBackup(dbDir, backupDir);
+        assertThat(info.entries()).anyMatch(e -> e.fileName().endsWith(".sst") && e.fileSize() > 8192L);
+        assertThat(manager.verifyBackup(backupDir)).isTrue();
+        manager.restoreBackup(backupDir, restoreDir);
+        try (KVDatabase restored = KVDatabase.open(restoreDir, opts)) {
+            assertThat(restored.get(bytes("bk-0000"))).isNotNull();
+            assertThat(restored.get(bytes("bk-0079"))).isNotNull();
+        }
+    }
 }

@@ -1040,4 +1040,42 @@ class DefaultStorageEngineTest {
                 .isInstanceOf(StorageException.class)
                 .hasMessageContaining("Database closed with previous failure");
     }
+
+    @Test
+    @DisplayName("DatabaseFactory with LeveledCompactionPlanner invokes recordCompaction and promotes compacted tables to L1")
+    void testLeveledCompactionPlannerIntegration(@TempDir Path tempDir) throws Exception {
+        io.jlsm.compaction.LeveledCompactionPlanner planner =
+                new io.jlsm.compaction.LeveledCompactionPlanner(2, 10L * 1024 * 1024);
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(4096L)
+                .withCompactionTrigger(2);
+
+        try (DefaultStorageEngine engine = (DefaultStorageEngine) DatabaseFactory.open(tempDir, options, planner)) {
+            assertThat(engine.compactionPlanner()).isSameAs(planner);
+
+            for (int i = 0; i < 10; i++) {
+                engine.put(bytes(String.format("lv1_%02d", i)), bytes("v1_" + "x".repeat(120)));
+            }
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+            assertThat(engine.liveTables()).hasSize(1);
+            assertThat(planner.levelOf(engine.liveTables().getFirst())).isZero();
+
+            for (int i = 0; i < 10; i++) {
+                engine.put(bytes(String.format("lv2_%02d", i)), bytes("v2_" + "y".repeat(120)));
+            }
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+            engine.awaitBackgroundTasks();
+
+            assertThat(engine.metrics().compactionCount()).isGreaterThanOrEqualTo(1L);
+            assertThat(engine.liveTables()).isNotEmpty();
+            for (var table : engine.liveTables()) {
+                assertThat(planner.levelOf(table)).isEqualTo(1);
+            }
+            assertThat(asString(engine.get(bytes("lv1_00")))).startsWith("v1_");
+            assertThat(asString(engine.get(bytes("lv2_09")))).startsWith("v2_");
+        }
+    }
 }

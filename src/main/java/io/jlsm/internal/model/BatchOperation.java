@@ -26,7 +26,7 @@ public record BatchOperation(RecordKind kind, byte[] key, byte[] value) {
             value = null;
         } else if (kind == RecordKind.RANGE_DELETE) {
             Objects.requireNonNull(value, "value (toKey) cannot be null for RANGE_DELETE operation");
-            if (Arrays.compare(key, value) >= 0) {
+            if (Arrays.compareUnsigned(key, value) >= 0) {
                 throw new IllegalArgumentException("fromKey must be strictly smaller than toKey for RANGE_DELETE: ["
                         + Arrays.toString(key) + ", " + Arrays.toString(value) + ")");
             }

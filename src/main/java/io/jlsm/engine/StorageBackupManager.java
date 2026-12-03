@@ -13,6 +13,7 @@ import io.jlsm.manifest.WalMeta;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -256,9 +257,14 @@ public final class StorageBackupManager {
 
 
     private static long calculateCrc32(Path path) throws IOException {
-        byte[] bytes = Files.readAllBytes(path);
         CRC32 crc = new CRC32();
-        crc.update(bytes);
+        byte[] buffer = new byte[4096];
+        try (InputStream in = Files.newInputStream(path)) {
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                crc.update(buffer, 0, read);
+            }
+        }
         return crc.getValue();
     }
 }

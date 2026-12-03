@@ -8,6 +8,7 @@ import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.merge.DefaultMergedIterator;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -28,23 +29,12 @@ public final class DefaultDiskStorageReader implements DiskStorageReader {
         Objects.requireNonNull(pinnedTables, "pinnedTables cannot be null");
         Objects.requireNonNull(key, "key cannot be null");
 
+        List<TableHandle> ordered = new ArrayList<>(pinnedTables);
+        ordered.sort(Comparator.comparingLong(TableHandle::maxSequence).reversed());
+
         InternalRecord best = null;
 
-        // Check range tombstones in pinned tables
-        for (TableHandle handle : pinnedTables) {
-            if (handle.minSequence() > maxSequence) {
-                continue;
-            }
-            for (RangeTombstone rt : handle.rangeTombstones()) {
-                if (rt.covers(key, Long.MIN_VALUE) && rt.sequenceNumber() <= maxSequence) {
-                    if (best == null || rt.sequenceNumber() > best.sequence()) {
-                        best = new InternalRecord.RangeDelete(rt.fromKey(), rt.toKey(), rt.sequenceNumber());
-                    }
-                }
-            }
-        }
-
-        for (TableHandle handle : pinnedTables) {
+        for (TableHandle handle : ordered) {
             // Prune search if SSTable was written strictly after maxSequence
             if (handle.minSequence() > maxSequence) {
                 continue;
@@ -54,17 +44,22 @@ public final class DefaultDiskStorageReader implements DiskStorageReader {
                 continue;
             }
             // Check per-SSTable Bloom Filter before performing SparseIndex binary search or 4KB disk block read
-            if (!handle.mightContain(key)) {
-                continue;
-            }
-
-            Optional<InternalRecord> candidate = handle.get(key);
-
-            if (candidate.isPresent()) {
-                InternalRecord record = candidate.get();
-                if (record.sequence() <= maxSequence) {
-                    if (best == null || record.sequence() > best.sequence()) {
+            if (handle.mightContain(key)) {
+                Optional<InternalRecord> candidate = handle.get(key);
+                if (candidate.isPresent()) {
+                    InternalRecord record = candidate.get();
+                    if (record.sequence() <= maxSequence && (best == null || record.sequence() > best.sequence())) {
                         best = record;
+                    }
+                }
+            }
+            // Check range tombstones only if this table can still beat the current best sequence
+            if (best == null || handle.maxSequence() > best.sequence()) {
+                for (RangeTombstone rt : handle.rangeTombstones()) {
+                    if (rt.covers(key, Long.MIN_VALUE) && rt.sequenceNumber() <= maxSequence) {
+                        if (best == null || rt.sequenceNumber() > best.sequence()) {
+                            best = new InternalRecord.RangeDelete(rt.fromKey(), rt.toKey(), rt.sequenceNumber());
+                        }
                     }
                 }
             }

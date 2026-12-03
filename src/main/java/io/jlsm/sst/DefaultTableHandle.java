@@ -49,7 +49,8 @@ public final class DefaultTableHandle implements TableHandle {
             BloomFilter bloomFilter,
             long minSequence,
             long maxSequence,
-            long fileSize
+            long fileSize,
+            List<RangeTombstone> initialRangeTombstones
     ) {
         this.channel = channel;
         this.header = header;
@@ -59,6 +60,7 @@ public final class DefaultTableHandle implements TableHandle {
         this.minSequence = minSequence;
         this.maxSequence = maxSequence;
         this.fileSize = fileSize;
+        this.cachedRangeTombstones = initialRangeTombstones;
     }
 
     /**
@@ -121,7 +123,14 @@ public final class DefaultTableHandle implements TableHandle {
         }
 
         // 1. Read and decode 32-byte Common Header
-        SSTableHeader header = SSTableHeader.decode(readBuffer(channel, 0L, SSTableHeader.HEADER_SIZE));
+        ByteBuffer headerBuf = readBuffer(channel, 0L, SSTableHeader.HEADER_SIZE);
+        int headerFlags = headerBuf.getInt(20);
+        SSTableHeader header = SSTableHeader.decode(headerBuf);
+        List<RangeTombstone> initialRangeTombstones =
+                ((headerFlags & SSTableHeader.FLAG_RANGE_TOMBSTONES_KNOWN) != 0
+                        && (headerFlags & SSTableHeader.FLAG_HAS_RANGE_TOMBSTONES) == 0)
+                        ? List.of()
+                        : null;
 
         // 2. Read and decode 40-byte Footer
         Footer footer = Footer.decode(readBuffer(channel, size - Footer.FOOTER_SIZE, Footer.FOOTER_SIZE));
@@ -167,7 +176,8 @@ public final class DefaultTableHandle implements TableHandle {
             maxSeq = Long.MAX_VALUE;
         }
 
-        return new DefaultTableHandle(channel, header, footer, sparseIndex, bloomFilter, minSeq, maxSeq, size);
+        return new DefaultTableHandle(
+                channel, header, footer, sparseIndex, bloomFilter, minSeq, maxSeq, size, initialRangeTombstones);
     }
 
     @Override
@@ -328,21 +338,36 @@ public final class DefaultTableHandle implements TableHandle {
             return Optional.empty();
         }
 
-        BlockMeta candidateBlock = blocks.get(candidateIndex);
-        List<InternalRecord> records;
-        try {
-            records = DataBlockDecoder.readAndDecode(channel, candidateBlock.blockOffset());
-        } catch (IOException e) {
-            throw new StorageException(ErrorCode.IO,
-                    "Failed to read data block at offset " + candidateBlock.blockOffset() + " for tableId: " + id(), e);
+        int startIndex = candidateIndex;
+        while (startIndex > 0 && ByteKey.copyOf(blocks.get(startIndex).firstKey()).equals(key)) {
+            startIndex--;
         }
 
-        for (InternalRecord record : records) {
-            if (key.equals(record.key())) {
-                return Optional.of(record);
+        InternalRecord best = null;
+        for (int i = startIndex; i < blocks.size(); i++) {
+            BlockMeta meta = blocks.get(i);
+            if (i > startIndex && ByteKey.copyOf(meta.firstKey()).compareTo(key) > 0) {
+                break;
+            }
+            List<InternalRecord> records;
+            try {
+                records = DataBlockDecoder.readAndDecode(channel, meta.blockOffset());
+            } catch (IOException e) {
+                throw new StorageException(ErrorCode.IO,
+                        "Failed to read data block at offset " + meta.blockOffset() + " for tableId: " + id(), e);
+            }
+            for (InternalRecord record : records) {
+                int cmp = record.key().compareTo(key);
+                if (cmp == 0) {
+                    if (best == null || record.sequence() > best.sequence()) {
+                        best = record;
+                    }
+                } else if (cmp > 0) {
+                    return Optional.ofNullable(best);
+                }
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(best);
     }
 
     /**

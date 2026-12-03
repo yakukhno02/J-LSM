@@ -663,6 +663,7 @@ public final class DefaultStorageEngine implements KVDatabase {
         }
 
         List<TableHandle> pinnedInputs = new ArrayList<>();
+        CompactionPlan plan;
         boolean retainTombstones;
         long targetFileSize;
 
@@ -683,7 +684,7 @@ public final class DefaultStorageEngine implements KVDatabase {
                 return;
             }
 
-            CompactionPlan plan = planOpt.get();
+            plan = planOpt.get();
             retainTombstones = plan.retainTombstones();
             targetFileSize = plan.targetFileSizeBytes();
 
@@ -781,6 +782,7 @@ public final class DefaultStorageEngine implements KVDatabase {
 
             liveTables.removeIf(t -> compactedTableIds.contains(t.id()));
             liveTables.addAll(newTableHandles);
+            compactionPlanner.recordCompaction(plan, newTableHandles);
             compactionCount.incrementAndGet();
 
             for (TableHandle handle : pinnedInputs) {
@@ -961,6 +963,10 @@ public final class DefaultStorageEngine implements KVDatabase {
 
     ManifestStore manifestStore() {
         return manifestStore;
+    }
+
+    CompactionPlanner compactionPlanner() {
+        return compactionPlanner;
     }
 
     Path directory() {

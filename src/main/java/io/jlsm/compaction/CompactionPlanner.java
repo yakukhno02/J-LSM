@@ -26,4 +26,15 @@ public interface CompactionPlanner {
      * @return a full {@link CompactionPlan}, or {@link Optional#empty()} if {@code liveTables} is empty
      */
     Optional<CompactionPlan> planFullCompaction(List<TableHandle> liveTables);
+
+    /**
+     * Notifies the planner after a {@link CompactionPlan} has committed {@code newTables},
+     * allowing stateful strategies such as {@link LeveledCompactionPlanner} to advance levels.
+     *
+     * @param plan      executed compaction plan
+     * @param newTables newly created output SSTables (empty if all inputs compacted away)
+     */
+    default void recordCompaction(CompactionPlan plan, List<TableHandle> newTables) {
+        // Default planners are stateless.
+    }
 }

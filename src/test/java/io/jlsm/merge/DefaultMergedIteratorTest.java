@@ -275,6 +275,66 @@ class DefaultMergedIteratorTest {
         }
     }
 
+    @Test
+    @DisplayName("Preserves older RangeDelete sharing fromKey with newer Put/RangeDelete during deduplication")
+    void testDeduplicationPreservesSameFromKeyRangeDelete() throws Exception {
+        // 1. Put("a"@10) + older RangeDelete("a".."z"@5) + Put("b"@2): RangeDelete must still shadow "b" when retainTombstones=false
+        RecordCursor newer = new ListRecordCursor(List.of(put("a", "va", 10L)));
+        RecordCursor older = new ListRecordCursor(List.of(
+                new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
+                put("b", "vb", 2L)
+        ));
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(newer, older), false)) {
+            List<InternalRecord> out = new ArrayList<>();
+            while (iter.advance()) {
+                out.add(iter.current());
+            }
+            assertThat(out).containsExactly(put("a", "va", 10L));
+        }
+
+        // 2. When retainTombstones=true, Put("a"@10) AND non-subsumed RangeDelete("a".."z"@5) must BOTH emit
+        RecordCursor newerMinor = new ListRecordCursor(List.of(put("a", "va", 10L)));
+        RecordCursor olderMinor = new ListRecordCursor(List.of(
+                new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
+                put("b", "vb", 2L)
+        ));
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(newerMinor, olderMinor), true)) {
+            List<InternalRecord> out = new ArrayList<>();
+            while (iter.advance()) {
+                out.add(iter.current());
+            }
+            assertThat(out).containsExactly(
+                    put("a", "va", 10L),
+                    new InternalRecord.RangeDelete(key("a"), key("z"), 5L)
+            );
+        }
+
+        // 3. Partial overlap ("0".."d"@20, "a".."d"@10 vs "a".."z"@5): partial ranges do not subsume wider ["a".."z")
+        RecordCursor top = new ListRecordCursor(List.of(
+                new InternalRecord.RangeDelete(key("0"), key("d"), 20L),
+                put("a", "va", 15L)
+        ));
+        RecordCursor wider = new ListRecordCursor(List.of(
+                new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
+                new InternalRecord.RangeDelete(key("a"), key("c"), 3L) // fully subsumed by ["a".."z"@5) and ["0".."d"@20)
+        ));
+        RecordCursor narrower = new ListRecordCursor(List.of(
+                new InternalRecord.RangeDelete(key("a"), key("d"), 10L)
+        ));
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(top, wider, narrower), true)) {
+            List<InternalRecord> out = new ArrayList<>();
+            while (iter.advance()) {
+                out.add(iter.current());
+            }
+            // "0".."d"@20 emitted; Put("a"@15) shadowed by "0".."d"@20;
+            // "a".."d"@10 subsumed by "0".."d"@20; "a".."c"@3 subsumed; "a".."z"@5 retained!
+            assertThat(out).containsExactly(
+                    new InternalRecord.RangeDelete(key("0"), key("d"), 20L),
+                    new InternalRecord.RangeDelete(key("a"), key("z"), 5L)
+            );
+        }
+    }
+
     private static final class ListRecordCursor implements RecordCursor {
         private final List<InternalRecord> records;
         private int index = -1;

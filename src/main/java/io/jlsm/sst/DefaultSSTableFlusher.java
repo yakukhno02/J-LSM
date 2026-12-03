@@ -8,6 +8,7 @@ import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
+import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
 
 import java.io.IOException;
@@ -89,8 +90,15 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
             long maxSeq = Long.MIN_VALUE;
             long totalRecordCount = 0L;
 
-            // 1. Write Common Header (32 bytes)
-            byte[] headerBytes = SSTableHeader.encode(fileId);
+            // 1. Write Common Header (32 bytes): preserve legacy reserved=0 when bloomFilterEnabled=false,
+            //    or advertise range-tombstone absence via FLAG_RANGE_TOMBSTONES_KNOWN for Bloom-enabled SSTables.
+            int initialHeaderFlags = bloomFilterEnabled ? SSTableHeader.FLAG_RANGE_TOMBSTONES_KNOWN : 0;
+            byte[] headerBytes = SSTableHeader.encode(
+                    fileId,
+                    DataBlockEncoder.BLOCK_SIZE,
+                    SSTableHeader.FORMAT_VERSION,
+                    initialHeaderFlags
+            );
             ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(headerBytes), currentOffset);
             currentOffset += headerBytes.length;
 
@@ -99,11 +107,15 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
             List<BlockMeta> blockIndex = new ArrayList<>();
             List<byte[]> bloomKeys = bloomFilterEnabled ? new ArrayList<>() : null;
             byte[] lastKey = null;
+            boolean hasRangeTombstones = false;
 
             while (sortedEntries.advance()) {
                 InternalRecord record = sortedEntries.current();
                 if (record == null) {
                     throw new IllegalStateException("RecordCursor returned null record");
+                }
+                if (record.kind() == RecordKind.RANGE_DELETE) {
+                    hasRangeTombstones = true;
                 }
 
                 ByteKey byteKey = Objects.requireNonNull(record.key(), "Record key cannot be null");
@@ -176,7 +188,16 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
             ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(footerBytes), currentOffset);
             currentOffset += footerBytes.length;
 
-            // 5. Force data to disk and close channel
+            // 5. Force data to disk (rewriting header flags first if range tombstones were written) and close channel
+            if (hasRangeTombstones) {
+                byte[] updatedHeader = SSTableHeader.encode(
+                        fileId,
+                        DataBlockEncoder.BLOCK_SIZE,
+                        SSTableHeader.FORMAT_VERSION,
+                        SSTableHeader.FLAG_RANGE_TOMBSTONES_KNOWN | SSTableHeader.FLAG_HAS_RANGE_TOMBSTONES
+                );
+                ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(updatedHeader), 0L);
+            }
             channel.force(true);
             channel.close();
             channel = null;
