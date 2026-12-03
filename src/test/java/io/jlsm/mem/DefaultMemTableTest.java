@@ -345,5 +345,28 @@ class DefaultMemTableTest {
             }
         }
         assertThat(scan35).containsExactly("keyA=v2", "keyB=tombstone", "keyC=v1");
+
+        // Same-key Put + RangeDelete ordering, empty slice [k, k), and direct equal seq tie in streaming cursor
+        DefaultMemTable mtRange = new DefaultMemTable();
+        mtRange.insert(key("a"), putRecord("a", "va", 10L));
+        mtRange.deleteRange(key("a"), key("z"), 5L);
+        mtRange.deleteRange(key("m"), key("z"), 20L);
+        mtRange.insert(key("m"), putRecord("m", "vm", 12L));
+
+        try (RecordCursor emptySlice = mtRange.scan(key("a"), key("a"))) {
+            assertThat(emptySlice.advance()).isFalse();
+        }
+        List<InternalRecord> streamed = new ArrayList<>();
+        try (RecordCursor sc = mtRange.scan(null, null)) {
+            while (sc.advance()) {
+                streamed.add(sc.current());
+            }
+        }
+        // "a" has Put@10 then RangeDelete@5; "m" is covered by RangeDelete@20 (so RangeDelete@20 precedes tombstoned "m"@20)
+        assertThat(streamed.get(0)).isEqualTo(putRecord("a", "va", 10L));
+        assertThat(streamed.get(1).kind()).isEqualTo(RecordKind.RANGE_DELETE);
+        assertThat(streamed.get(1).sequence()).isEqualTo(5L);
+        assertThat(streamed.get(2).key()).isEqualTo(key("m"));
+        assertThat(streamed.get(2).sequence()).isEqualTo(20L);
     }
 }

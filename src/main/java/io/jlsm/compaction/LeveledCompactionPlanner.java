@@ -140,6 +140,7 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
         tableLevelMap.put(tableId, level);
     }
 
+    @Override
     public void recordCompaction(CompactionPlan plan, List<TableHandle> newTables) {
         Objects.requireNonNull(plan, "plan cannot be null");
         Objects.requireNonNull(newTables, "newTables cannot be null");

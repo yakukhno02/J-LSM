@@ -618,6 +618,32 @@ class DefaultCompactorTest {
         }
     }
 
+    @Test
+    @DisplayName("Minor compaction retains RangeDelete sharing fromKey with newer Put and prevents key resurrection")
+    void testMinorCompactionRetainsSameFromKeyRangeDelete() throws Exception {
+        TableMeta m0 = flusher.build(1L, new ListCursor(List.of(put("b", "old-b", 2L))));
+        TableMeta m1 = flusher.build(2L, new ListCursor(List.of(
+                new InternalRecord.RangeDelete(key("a"), key("z"), 5L)
+        )));
+        TableMeta m2 = flusher.build(3L, new ListCursor(List.of(put("a", "new-a", 10L))));
+
+        try (DefaultTableHandle h0 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m0);
+             DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), m1);
+             DefaultTableHandle h2 = DefaultTableHandle.open(storageIO, flusher.sstPath(3L), m2)) {
+            // Minor compaction over [h1, h2] with retainTombstones = true
+            Optional<TableMeta> compactedOpt = compactor.build(4L, List.of(h1, h2), true);
+            assertThat(compactedOpt).isPresent();
+            try (DefaultTableHandle hCompacted = DefaultTableHandle.open(storageIO, flusher.sstPath(4L), compactedOpt.get())) {
+                io.jlsm.sst.DefaultDiskStorageReader reader = new io.jlsm.sst.DefaultDiskStorageReader();
+                assertThat(reader.search(List.of(h0, hCompacted), key("a"))).contains(put("a", "new-a", 10L));
+                // "b" from older uncompacted h0 must remain shadowed by retained RangeDelete("a".."z"@5)
+                assertThat(reader.search(List.of(h0, hCompacted), key("b")))
+                        .isPresent()
+                        .hasValueSatisfying(rec -> assertThat(rec.isTombstone()).isTrue());
+            }
+        }
+    }
+
     private static final class ListCursor implements RecordCursor {
         private final Iterator<InternalRecord> it;
         private InternalRecord cur;

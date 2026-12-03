@@ -341,6 +341,27 @@ class DefaultDiskStorageReaderTest {
         }
     }
 
+    @Test
+    @DisplayName("Cold table point search skips all data block reads when BloomFilter rejects missing key and no RangeDelete exists")
+    void testColdBloomFilterSkipsBlockReadsWithoutRangeTombstones() throws Exception {
+        io.jlsm.internal.io.FaultInjectingStorage faultIo = new io.jlsm.internal.io.FaultInjectingStorage(storageIO);
+        DefaultSSTableFlusher faultFlusher = new DefaultSSTableFlusher(tempDir, faultIo);
+
+        List<InternalRecord> entries = new ArrayList<>();
+        for (int i = 0; i < 120; i++) {
+            entries.add(put(String.format("cold-key-%04d", i), "payload-" + "x".repeat(80), i + 1L));
+        }
+        TableMeta meta = faultFlusher.build(77L, new ListCursor(entries));
+
+        try (DefaultTableHandle cold = DefaultTableHandle.open(faultIo, faultFlusher.sstPath(77L), meta)) {
+            assertThat(cold.sparseIndex().blocks()).hasSizeGreaterThan(1);
+            faultIo.reset();
+
+            assertThat(reader.search(List.of(cold), key("definitely-absent-key"))).isEmpty();
+            assertThat(faultIo.readCallCount()).isZero();
+        }
+    }
+
     private static final class ListCursor implements RecordCursor {
         private final Iterator<InternalRecord> it;
         private InternalRecord cur;

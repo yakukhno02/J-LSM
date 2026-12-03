@@ -508,6 +508,25 @@ class DefaultTableHandleTest {
         }
     }
 
+    @Test
+    @DisplayName("Resolves Put + RangeDelete sharing the same key even across a 4KB block boundary")
+    void testPointLookupSameKeySpanningBlockBoundary() throws Exception {
+        String huge = "V".repeat(4050);
+        // Put("k_dup"@10) fills block 0 (8 + 17 + 5 + 4050 = 4080 <= 4092B); RangeDelete("k_dup".."z"@5) overflows into block 1 whose firstKey is "k_dup"
+        TableMeta meta = flusher.build(31L, new ListCursor(List.of(
+                put("k_dup", huge, 10L),
+                InternalRecord.rangeDelete(key("k_dup"), key("z"), 5L)
+        )));
+
+        try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(31L), meta)) {
+            assertThat(handle.sparseIndex().blocks()).hasSize(2);
+            Optional<InternalRecord> found = handle.get(key("k_dup"));
+            assertThat(found).isPresent();
+            assertThat(found.get().sequence()).isEqualTo(10L);
+            assertThat(found.get().kind()).isEqualTo(RecordKind.PUT);
+        }
+    }
+
     private static final class ListCursor implements RecordCursor {
         private final Iterator<InternalRecord> it;
         private InternalRecord cur;

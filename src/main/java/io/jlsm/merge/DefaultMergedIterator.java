@@ -6,10 +6,12 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.Queue;
 
 /**
  * Standard K-way merge iterator implementing {@link MergedIterator}.
@@ -26,6 +28,7 @@ public final class DefaultMergedIterator implements MergedIterator {
     private final PriorityQueue<CursorHead> heap;
     private final boolean retainTombstones;
     private final List<RangeTombstone> rangeTombstones;
+    private final Queue<InternalRecord> deferredRecords;
     private InternalRecord currentRecord;
     private boolean closed;
 
@@ -40,6 +43,7 @@ public final class DefaultMergedIterator implements MergedIterator {
         this.heap = new PriorityQueue<>();
         this.retainTombstones = retainTombstones;
         this.rangeTombstones = new ArrayList<>(rangeTombstones);
+        this.deferredRecords = new ArrayDeque<>();
 
         for (int i = 0; i < this.inputs.size(); i++) {
             RecordCursor cursor = this.inputs.get(i);
@@ -53,6 +57,11 @@ public final class DefaultMergedIterator implements MergedIterator {
     public boolean advance() throws StorageException {
         ensureOpen();
 
+        if (!deferredRecords.isEmpty()) {
+            this.currentRecord = deferredRecords.poll();
+            return true;
+        }
+
         while (!heap.isEmpty()) {
             CursorHead winnerHead = heap.poll();
             if (winnerHead == null) {
@@ -63,34 +72,48 @@ public final class DefaultMergedIterator implements MergedIterator {
             // Advance the winning cursor
             advanceCursorAndReinsert(winnerHead);
 
-            // Deduplicate: advance all other cursors pointing to the exact same key
+            // Deduplicate all cursors at winner.key(), but preserve any RangeDelete records since
+            // they cover [fromKey, toKey) beyond the single point key.
+            List<InternalRecord.RangeDelete> duplicateRangeDeletes = null;
             while (!heap.isEmpty() && heap.peek().current().key().equals(winner.key())) {
                 CursorHead duplicateHead = heap.poll();
                 if (duplicateHead != null) {
+                    InternalRecord duplicate = duplicateHead.current();
+                    if (duplicate instanceof InternalRecord.RangeDelete rd) {
+                        rangeTombstones.add(rd.toRangeTombstone());
+                        if (retainTombstones) {
+                            if (duplicateRangeDeletes == null) {
+                                duplicateRangeDeletes = new ArrayList<>();
+                            }
+                            duplicateRangeDeletes.add(rd);
+                        }
+                    }
                     advanceCursorAndReinsert(duplicateHead);
                 }
             }
 
-            // Dynamically register range tombstones encountered in the stream
+            // Dynamically register range tombstone if winner is a RangeDelete
             if (winner instanceof InternalRecord.RangeDelete rd) {
                 rangeTombstones.add(rd.toRangeTombstone());
             }
 
-            // Check if point record is shadowed by any known range tombstone
-            boolean shadowedByRangeTombstone = false;
-            for (RangeTombstone rt : rangeTombstones) {
-                if (rt.covers(winner.key(), winner.sequence())) {
-                    shadowedByRangeTombstone = true;
-                    break;
+            if (duplicateRangeDeletes != null) {
+                for (InternalRecord.RangeDelete rd : duplicateRangeDeletes) {
+                    if (!isRangeDeleteSubsumed(rd, rangeTombstones)) {
+                        deferredRecords.add(rd);
+                    }
                 }
             }
 
-            if (shadowedByRangeTombstone) {
-                continue;
-            }
+            boolean shadowedByRangeTombstone = (winner instanceof InternalRecord.RangeDelete rd)
+                    ? isRangeDeleteSubsumed(rd, rangeTombstones)
+                    : isPointRecordShadowed(winner, rangeTombstones);
 
-            // If tombstone filtering is active, skip tombstones
-            if (winner.isTombstone() && !retainTombstones) {
+            if (shadowedByRangeTombstone || (winner.isTombstone() && !retainTombstones)) {
+                if (!deferredRecords.isEmpty()) {
+                    this.currentRecord = deferredRecords.poll();
+                    return true;
+                }
                 continue;
             }
 
@@ -99,6 +122,26 @@ public final class DefaultMergedIterator implements MergedIterator {
         }
 
         this.currentRecord = null;
+        return false;
+    }
+
+    private static boolean isPointRecordShadowed(InternalRecord record, List<RangeTombstone> tombstones) {
+        for (RangeTombstone rt : tombstones) {
+            if (rt.covers(record.key(), record.sequence())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRangeDeleteSubsumed(InternalRecord.RangeDelete rd, List<RangeTombstone> tombstones) {
+        for (RangeTombstone rt : tombstones) {
+            if (rt.sequenceNumber() > rd.sequence()
+                    && rt.fromKey().compareTo(rd.fromKey()) <= 0
+                    && rt.toKey().compareTo(rd.toKey()) >= 0) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -121,6 +164,7 @@ public final class DefaultMergedIterator implements MergedIterator {
         closed = true;
         currentRecord = null;
         heap.clear();
+        deferredRecords.clear();
 
         StorageException firstException = null;
         for (RecordCursor cursor : inputs) {

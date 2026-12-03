@@ -99,5 +99,14 @@ class BatchOperationTest {
                 .isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> BatchOperation.deleteRange(ok, null))
                 .isInstanceOf(NullPointerException.class);
+
+        // Unsigned lexicographical byte comparison: 0x01 < 0x80
+        byte[] low = new byte[]{0x01};
+        byte[] high = new byte[]{(byte) 0x80};
+        BatchOperation unsignedRange = BatchOperation.deleteRange(low, high);
+        assertThat(unsignedRange.rawKey()).isEqualTo(low);
+        assertThat(unsignedRange.rawValue()).isEqualTo(high);
+        assertThatThrownBy(() -> BatchOperation.deleteRange(high, low))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
