@@ -534,7 +534,7 @@ class DefaultStorageEngineTest {
     void testRepeatedOverwritesDoNotStallBudget(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
         DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
+                DurabilityMode.BUFFERED,
                 4096L, // 4KB budget
                 defaults.compactionTrigger(),
                 defaults.maxOpenScans(),

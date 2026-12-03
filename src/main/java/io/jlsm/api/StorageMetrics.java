@@ -1,5 +1,7 @@
 package io.jlsm.api;
 
+import java.util.Locale;
+
 public record StorageMetrics(
         long putsCount,
         long getsCount,
@@ -57,6 +59,7 @@ public record StorageMetrics(
 
     public String toSummaryString() {
         return String.format(
+                Locale.ROOT,
                 "StorageMetrics[ops(put=%d, get=%d, del=%d, scan=%d), mem=%.2fMB/%.2fMB (%.1f%%), tables=%d (%.2fMB), wal=%.2fMB, flushes=%d, compactions=%d]",
                 putsCount, getsCount, deletesCount, scansCount,
                 totalMemoryBytes / (1024.0 * 1024.0),
