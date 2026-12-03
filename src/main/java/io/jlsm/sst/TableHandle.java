@@ -31,11 +31,11 @@ public interface TableHandle extends AutoCloseable {
         return Optional.empty();
     }
 
-    default Optional<ByteKey> lastKey() {
+    default Optional<ByteKey> lastKey() throws StorageException {
         return Optional.empty();
     }
 
-    default List<RangeTombstone> rangeTombstones() {
+    default List<RangeTombstone> rangeTombstones() throws StorageException {
         return List.of();
     }
 

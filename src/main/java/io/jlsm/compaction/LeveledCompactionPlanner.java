@@ -1,5 +1,6 @@
 package io.jlsm.compaction;
 
+import io.jlsm.api.StorageException;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.sst.TableHandle;
 
@@ -328,7 +329,7 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
             return true;
         }
         Optional<ByteKey> first = table.firstKey();
-        Optional<ByteKey> last = table.lastKey();
+        Optional<ByteKey> last = readLastKey(table);
 
         if (first.isPresent() && last.isPresent()) {
             ByteKey tMin = first.get();
@@ -345,7 +346,7 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
         ByteKey max = null;
         for (TableHandle handle : tables) {
             Optional<ByteKey> first = handle.firstKey();
-            Optional<ByteKey> last = handle.lastKey();
+            Optional<ByteKey> last = readLastKey(handle);
             if (first.isPresent()) {
                 if (min == null || first.get().compareTo(min) < 0) {
                     min = first.get();
@@ -358,6 +359,14 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
             }
         }
         return new KeyBounds(min, max);
+    }
+
+    private static Optional<ByteKey> readLastKey(TableHandle handle) {
+        try {
+            return handle.lastKey();
+        } catch (StorageException e) {
+            throw new IllegalStateException("Failed to read lastKey for SSTable " + handle.id(), e);
+        }
     }
 
     private boolean isBaseGenerationIncluded(

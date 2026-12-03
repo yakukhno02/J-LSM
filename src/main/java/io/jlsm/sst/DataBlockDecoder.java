@@ -3,6 +3,7 @@ package io.jlsm.sst;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 
@@ -36,15 +37,8 @@ public final class DataBlockDecoder {
             throws StorageException, IOException {
         Objects.requireNonNull(channel, "channel cannot be null");
         ByteBuffer buffer = ByteBuffer.allocate(DataBlockEncoder.BLOCK_SIZE).order(ByteOrder.BIG_ENDIAN);
-        long currentPos = blockOffset;
-        while (buffer.hasRemaining()) {
-            int read = channel.read(buffer, currentPos);
-            if (read < 0) {
-                throw new StorageException(ErrorCode.CORRUPTION,
-                        "Unexpected end of channel reading data block at offset " + blockOffset);
-            }
-            currentPos += read;
-        }
+        ChannelIOUtils.readFullyOrThrowCorruption(
+                channel, buffer, blockOffset, "Unexpected end of channel reading data block");
         buffer.flip();
         return decode(buffer);
     }

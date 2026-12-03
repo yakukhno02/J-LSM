@@ -2,6 +2,7 @@ package io.jlsm.sst;
 
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
+import io.jlsm.internal.model.ByteKey;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -28,6 +29,42 @@ public record SparseIndex(List<BlockMeta> blocks) {
      */
     public byte[] encode() {
         return encode(blocks);
+    }
+
+    /**
+     * Finds the index of the last block whose {@code firstKey} is less than or equal to {@code key}.
+     *
+     * @param key lookup key
+     * @return matching block index, or {@code -1} if blocks are empty or {@code key < blocks.getFirst().firstKey()}
+     */
+    public int findCandidateBlockIndex(ByteKey key) {
+        return findCandidateBlockIndex(key, blocks);
+    }
+
+    /**
+     * Binary-searches a sorted list of block descriptors for the candidate block containing {@code key}.
+     *
+     * @param key    lookup key
+     * @param blocks sorted block descriptors
+     * @return matching block index, or {@code -1} if none can contain {@code key}
+     */
+    public static int findCandidateBlockIndex(ByteKey key, List<BlockMeta> blocks) {
+        Objects.requireNonNull(key, "key cannot be null");
+        Objects.requireNonNull(blocks, "blocks cannot be null");
+        int low = 0;
+        int high = blocks.size() - 1;
+        int candidate = -1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            int cmp = ByteKey.copyOf(blocks.get(mid).firstKey()).compareTo(key);
+            if (cmp <= 0) {
+                candidate = mid;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+        return candidate;
     }
 
     /**

@@ -15,7 +15,7 @@ import io.jlsm.sst.SSTableFlusher;
 import io.jlsm.sst.SSTableHeader;
 import io.jlsm.sst.TableHandle;
 
-import java.nio.file.Files;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,8 +38,6 @@ public final class DefaultCompactor implements Compactor {
     private static final int BLOOM_HEADER_AND_FOOTER_OVERHEAD = 40; // JBLM header + CRC + word rounding
 
     private final SSTableFlusher flusher;
-    private final Path baseDir;
-    private final StorageIO storageIO;
     private final long defaultTargetFileSizeBytes;
 
     public DefaultCompactor(Path baseDir, StorageIO storageIO) {
@@ -47,8 +45,8 @@ public final class DefaultCompactor implements Compactor {
     }
 
     public DefaultCompactor(Path baseDir, StorageIO storageIO, long defaultTargetFileSizeBytes) {
-        this.baseDir = Objects.requireNonNull(baseDir, "baseDir cannot be null");
-        this.storageIO = Objects.requireNonNull(storageIO, "storageIO cannot be null");
+        Objects.requireNonNull(baseDir, "baseDir cannot be null");
+        Objects.requireNonNull(storageIO, "storageIO cannot be null");
         if (defaultTargetFileSizeBytes <= 0) {
             throw new IllegalArgumentException("defaultTargetFileSizeBytes must be positive: " + defaultTargetFileSizeBytes);
         }
@@ -58,8 +56,6 @@ public final class DefaultCompactor implements Compactor {
 
     public DefaultCompactor(SSTableFlusher flusher) {
         this.flusher = Objects.requireNonNull(flusher, "flusher cannot be null");
-        this.baseDir = null;
-        this.storageIO = null;
         this.defaultTargetFileSizeBytes = DEFAULT_TARGET_FILE_SIZE;
     }
 
@@ -184,22 +180,8 @@ public final class DefaultCompactor implements Compactor {
         }
         for (TableMeta meta : producedTables) {
             try {
-                if (flusher instanceof DefaultSSTableFlusher defaultFlusher) {
-                    Path sstPath = defaultFlusher.sstPath(meta.tableId());
-                    if (storageIO != null) {
-                        storageIO.deleteIfExists(sstPath);
-                    } else {
-                        Files.deleteIfExists(sstPath);
-                    }
-                } else if (baseDir != null) {
-                    Path sstPath = baseDir.resolve(String.format("%06d.sst", meta.tableId()));
-                    if (storageIO != null) {
-                        storageIO.deleteIfExists(sstPath);
-                    } else {
-                        Files.deleteIfExists(sstPath);
-                    }
-                }
-            } catch (Exception ignored) {
+                flusher.deleteTableIfExists(meta.tableId());
+            } catch (IOException | RuntimeException ignored) {
             }
         }
     }
@@ -219,7 +201,7 @@ public final class DefaultCompactor implements Compactor {
      * Cursor wrapper that yields a pre-fetched first record before delegating subsequent
      * advances to the underlying {@link RecordCursor}.
      */
-    private static final class PrependRecordCursor implements RecordCursor {
+    static final class PrependRecordCursor implements RecordCursor {
         private final InternalRecord firstRecord;
         private final RecordCursor delegate;
         private int state = 0; // 0 = before first advance, 1 = on firstRecord, 2 = delegating, 3 = EOF/closed
@@ -274,7 +256,7 @@ public final class DefaultCompactor implements Compactor {
      * size does not exceed {@code targetFileSizeBytes} (unless a single record requires at least
      * one 4KB block that exceeds a very small {@code targetFileSizeBytes}).
      */
-    private static final class SplitRecordCursor implements RecordCursor {
+    static final class SplitRecordCursor implements RecordCursor {
         private final RecordCursor delegate;
         private final long targetFileSizeBytes;
 

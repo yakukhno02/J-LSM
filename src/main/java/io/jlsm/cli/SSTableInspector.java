@@ -3,6 +3,7 @@ package io.jlsm.cli;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.InternalRecord;
@@ -89,7 +90,8 @@ public final class SSTableInspector {
             for (int i = 0; i < blocks.size(); i++) {
                 BlockMeta meta = blocks.get(i);
                 blockBuf.clear();
-                readFully(channel, blockBuf, meta.blockOffset());
+                ChannelIOUtils.readFullyOrThrowCorruption(
+                        channel, blockBuf, meta.blockOffset(), "Unexpected EOF inspecting SSTable");
                 blockBuf.flip();
 
                 int recordCount = blockBuf.getInt(0);
@@ -135,16 +137,5 @@ public final class SSTableInspector {
             return s.substring(0, 29) + "...";
         }
         return s;
-    }
-
-    private static void readFully(ChannelIO channel, ByteBuffer dst, long position) throws IOException, StorageException {
-        long currentPos = position;
-        while (dst.hasRemaining()) {
-            int read = channel.read(dst, currentPos);
-            if (read < 0) {
-                throw new StorageException(ErrorCode.CORRUPTION, "Unexpected EOF at offset " + currentPos);
-            }
-            currentPos += read;
-        }
     }
 }

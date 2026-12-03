@@ -3,6 +3,7 @@ package io.jlsm.sst;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
@@ -58,6 +59,11 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
     }
 
     @Override
+    public void deleteTableIfExists(long fileId) throws IOException {
+        storageIO.deleteIfExists(sstPath(fileId));
+    }
+
+    @Override
     public TableMeta build(long fileId, RecordCursor sortedEntries) throws StorageException {
         Objects.requireNonNull(sortedEntries, "sortedEntries cannot be null");
         if (fileId < 0) {
@@ -85,7 +91,7 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
 
             // 1. Write Common Header (32 bytes)
             byte[] headerBytes = SSTableHeader.encode(fileId);
-            writeFully(channel, ByteBuffer.wrap(headerBytes), currentOffset);
+            ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(headerBytes), currentOffset);
             currentOffset += headerBytes.length;
 
             // 2. Iterate through sorted entries and encode 4KB data blocks
@@ -123,7 +129,7 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
 
                 if (!encoder.canFit(keyLen, valLen)) {
                     FinishedBlock finishedBlock = encoder.finishBlock();
-                    writeFully(channel, ByteBuffer.wrap(finishedBlock.blockBytes()), currentOffset);
+                    ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(finishedBlock.blockBytes()), currentOffset);
                     blockIndex.add(new BlockMeta(currentOffset, DataBlockEncoder.BLOCK_SIZE, finishedBlock.firstKey()));
                     currentOffset += DataBlockEncoder.BLOCK_SIZE;
                     encoder.reset();
@@ -135,7 +141,7 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
             // Flush remaining data block if any
             if (encoder.hasRecords()) {
                 FinishedBlock finishedBlock = encoder.finishBlock();
-                writeFully(channel, ByteBuffer.wrap(finishedBlock.blockBytes()), currentOffset);
+                ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(finishedBlock.blockBytes()), currentOffset);
                 blockIndex.add(new BlockMeta(currentOffset, DataBlockEncoder.BLOCK_SIZE, finishedBlock.firstKey()));
                 currentOffset += DataBlockEncoder.BLOCK_SIZE;
                 encoder.reset();
@@ -153,21 +159,21 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
                     bloomFilter.add(keyBytes);
                 }
                 byte[] bloomBytes = bloomFilter.encode();
-                writeFully(channel, ByteBuffer.wrap(bloomBytes), currentOffset);
+                ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(bloomBytes), currentOffset);
                 currentOffset += bloomBytes.length;
             }
 
             // 4. Write Sparse Index
             long indexOffset = currentOffset;
             byte[] indexBytes = SparseIndex.encode(blockIndex);
-            writeFully(channel, ByteBuffer.wrap(indexBytes), currentOffset);
+            ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(indexBytes), currentOffset);
             currentOffset += indexBytes.length;
             long indexLength = indexBytes.length;
 
             // 5. Write Footer (40 bytes)
             Footer footer = new Footer(indexOffset, indexLength, totalRecordCount, blockIndex.size(), Footer.CURRENT_VERSION);
             byte[] footerBytes = footer.encode();
-            writeFully(channel, ByteBuffer.wrap(footerBytes), currentOffset);
+            ChannelIOUtils.writeFully(channel, ByteBuffer.wrap(footerBytes), currentOffset);
             currentOffset += footerBytes.length;
 
             // 5. Force data to disk and close channel
@@ -199,17 +205,6 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
                     storageIO.deleteIfExists(tmpFile);
                 } catch (Exception ignored) {}
             }
-        }
-    }
-
-    private static void writeFully(ChannelIO channel, ByteBuffer buffer, long position) throws IOException {
-        long currentPos = position;
-        while (buffer.hasRemaining()) {
-            int written = channel.write(buffer, currentPos);
-            if (written < 0) {
-                throw new IOException("Unexpected end of channel while writing SSTable");
-            }
-            currentPos += written;
         }
     }
 }

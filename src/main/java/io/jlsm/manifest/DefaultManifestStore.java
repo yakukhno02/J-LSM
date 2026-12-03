@@ -4,6 +4,7 @@ import io.jlsm.api.CorruptedLogException;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.ChannelIOUtils;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -70,7 +71,7 @@ public final class DefaultManifestStore implements ManifestStore {
                 }
 
                 lenBuf.clear();
-                readFully(channel, lenBuf, currentOffset);
+                ChannelIOUtils.readFully(channel, lenBuf, currentOffset);
                 lenBuf.flip();
                 int payloadLength = lenBuf.getInt();
 
@@ -89,7 +90,7 @@ public final class DefaultManifestStore implements ManifestStore {
                 }
 
                 ByteBuffer frameBuf = ByteBuffer.allocate(totalFrameLen).order(ByteOrder.BIG_ENDIAN);
-                readFully(channel, frameBuf, currentOffset);
+                ChannelIOUtils.readFully(channel, frameBuf, currentOffset);
 
                 int storedCrc = frameBuf.getInt(totalFrameLen - 4);
 
@@ -139,7 +140,7 @@ public final class DefaultManifestStore implements ManifestStore {
 
         ByteBuffer frameBuf = encodeSnapshotFrame(snapshot);
         try {
-            writeFully(channel, frameBuf, writeOffset);
+            ChannelIOUtils.writeFully(channel, frameBuf, writeOffset);
             channel.force(true);
             writeOffset += frameBuf.capacity();
             currentSnapshot = snapshot;
@@ -182,13 +183,13 @@ public final class DefaultManifestStore implements ManifestStore {
         headerBuf.putInt((int) crc32.getValue());
         headerBuf.flip();
 
-        writeFully(channel, headerBuf, 0L);
+        ChannelIOUtils.writeFully(channel, headerBuf, 0L);
         channel.force(true);
     }
 
     private static void validateHeader(ChannelIO channel, Path path) throws IOException, StorageException {
         ByteBuffer headerBuf = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
-        readFully(channel, headerBuf, 0L);
+        ChannelIOUtils.readFully(channel, headerBuf, 0L);
         headerBuf.flip();
 
         int magic = headerBuf.getInt();
@@ -296,27 +297,5 @@ public final class DefaultManifestStore implements ManifestStore {
     private static void truncateTail(ChannelIO channel, long validSize) throws IOException {
         channel.truncate(validSize);
         channel.force(true);
-    }
-
-    private static void readFully(ChannelIO channel, ByteBuffer dst, long position) throws IOException {
-        long currentPos = position;
-        while (dst.hasRemaining()) {
-            int read = channel.read(dst, currentPos);
-            if (read < 0) {
-                throw new IOException("Unexpected EOF while reading MANIFEST");
-            }
-            currentPos += read;
-        }
-    }
-
-    private static void writeFully(ChannelIO channel, ByteBuffer src, long position) throws IOException {
-        long currentPos = position;
-        while (src.hasRemaining()) {
-            int written = channel.write(src, currentPos);
-            if (written < 0) {
-                throw new IOException("Unexpected end of channel while writing MANIFEST");
-            }
-            currentPos += written;
-        }
     }
 }
