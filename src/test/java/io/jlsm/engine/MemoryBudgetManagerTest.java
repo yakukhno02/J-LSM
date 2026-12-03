@@ -1,6 +1,8 @@
 package io.jlsm.engine;
 
 import io.jlsm.api.DatabaseOptions;
+import io.jlsm.api.ErrorCode;
+import io.jlsm.api.StorageException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -84,5 +86,56 @@ class MemoryBudgetManagerTest {
         // Invalid budget throws
         assertThatThrownBy(() -> new MemoryBudgetManager(0L))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("Tracks utilization, setAllocated transitions, interrupted backpressure, and close")
+    void testUtilizationSetAllocatedInterruptAndClose() throws Exception {
+        MemoryBudgetManager manager = new MemoryBudgetManager(1000L);
+        assertThat(manager.budgetUtilization()).isEqualTo(0.0);
+        assertThat(manager.isBackpressured()).isFalse();
+
+        manager.acquire(0L);
+        manager.release(0L);
+        assertThat(manager.allocatedBytes()).isZero();
+
+        manager.setAllocated(900L);
+        assertThat(manager.budgetUtilization()).isEqualTo(0.9);
+        assertThat(manager.isUnderMemoryPressure()).isTrue();
+        assertThat(manager.isBackpressured()).isFalse();
+
+        // Dropping from above lowWatermark to below lowWatermark wakes waiters
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch interrupted = new CountDownLatch(1);
+        Thread waiter = new Thread(() -> {
+            started.countDown();
+            try {
+                manager.checkBackpressure();
+            } catch (StorageException e) {
+                if (e.code() == ErrorCode.INTERRUPTED) {
+                    interrupted.countDown();
+                }
+            }
+        });
+        waiter.start();
+        assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(50);
+        waiter.interrupt();
+        assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+        waiter.join();
+        assertThat(manager.isBackpressured()).isTrue();
+        manager.resetWaitNanos();
+        assertThat(manager.isBackpressured()).isFalse();
+
+        // setAllocated dropping below low watermark
+        manager.setAllocated(200L);
+        assertThat(manager.isUnderMemoryPressure()).isFalse();
+        manager.checkBackpressure();
+
+        // close unblocks and turns future acquire/checkBackpressure into no-ops
+        manager.close();
+        manager.acquire(500L);
+        manager.checkBackpressure();
+        assertThat(manager.allocatedBytes()).isEqualTo(200L);
     }
 }

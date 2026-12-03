@@ -858,4 +858,159 @@ class DefaultStorageEngineTest {
             assertThat(asString(restoredDb.get(bytes("key2")))).isEqualTo("val2");
         }
     }
+
+    @Test
+    @DisplayName("KVDatabase.open cleans up orphan .sst.tmp and unreferenced .sst files on startup")
+    void testStartupCleansUpOrphanSstAndTmpFiles(@TempDir Path tempDir) throws Exception {
+        try (KVDatabase db = KVDatabase.open(tempDir, DatabaseOptions.defaults())) {
+            db.put(bytes("live_k"), bytes("live_v"));
+        }
+
+        Path orphanTmp = tempDir.resolve("000999.sst.tmp");
+        Path orphanSst = tempDir.resolve("000888.sst");
+        Files.write(orphanTmp, bytes("partial-temp-sstable"));
+        Files.write(orphanSst, bytes("unreferenced-orphan-sstable"));
+
+        try (KVDatabase reopened = KVDatabase.open(tempDir, DatabaseOptions.defaults())) {
+            assertThat(Files.exists(orphanTmp)).isFalse();
+            assertThat(Files.exists(orphanSst)).isFalse();
+            assertThat(asString(reopened.get(bytes("live_k")))).isEqualTo("live_v");
+        }
+    }
+
+    @Test
+    @DisplayName("Enforces maxLiveTables write stall and maxIndexBytes limit")
+    void testMaxLiveTablesAndMaxIndexBytesEnforcement(@TempDir Path tempDir) throws Exception {
+        // 1. maxLiveTables write-stall triggers synchronous compaction catch-up without error
+        Path liveTablesDir = tempDir.resolve("max-live-tables");
+        Files.createDirectories(liveTablesDir);
+        DatabaseOptions tableLimitOpts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(256L)
+                .withCompactionTrigger(2)
+                .withMaxLiveTables(3);
+
+        try (KVDatabase db = KVDatabase.open(liveTablesDir, tableLimitOpts)) {
+            for (int i = 0; i < 40; i++) {
+                db.put(bytes("k_" + i), bytes("v_" + i + "_" + "a".repeat(32)));
+            }
+            assertThat(db.metrics().compactionCount()).isGreaterThan(0);
+            for (int i = 0; i < 40; i++) {
+                assertThat(asString(db.get(bytes("k_" + i)))).startsWith("v_" + i + "_");
+            }
+        }
+
+        // 2. maxIndexBytes throws LIMIT_EXCEEDED when index+bloom bytes exceed limit even after compaction
+        Path indexLimitDir = tempDir.resolve("max-index-bytes");
+        Files.createDirectories(indexLimitDir);
+        DatabaseOptions tinyIndexOpts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(256L)
+                .withMaxIndexBytes(32L);
+
+        try (KVDatabase db = KVDatabase.open(indexLimitDir, tinyIndexOpts)) {
+            assertThatThrownBy(() -> {
+                for (int i = 0; i < 50; i++) {
+                    db.put(bytes("idx_k_" + i), bytes("idx_val_" + "z".repeat(48)));
+                }
+            }).isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.LIMIT_EXCEEDED));
+        }
+    }
+
+    @Test
+    @DisplayName("Covers immutableMemTable get(), closed scan iterator, WriteBatch/deleteRange validations, and background error poisoning")
+    void testEngineEdgeBranchesAndBackgroundPoisoning(@TempDir Path tempDir) throws Exception {
+        Path dir1 = tempDir.resolve("edge-1");
+        Files.createDirectories(dir1);
+        DatabaseOptions opts = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
+
+        try (KVDatabase db = KVDatabase.open(dir1, opts)) {
+            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+            db.put(bytes("imm_key"), bytes("imm_val"));
+            engine.rotateMemTable();
+            // Hits immutableMemTable.get() before flush
+            assertThat(asString(db.get(bytes("imm_key")))).isEqualTo("imm_val");
+
+            // Closed ScanIterator behavior
+            ClosableIterator<Entry> scanIt = db.scan(null, null);
+            scanIt.close();
+            scanIt.close();
+            assertThat(scanIt.hasNext()).isFalse();
+            assertThatThrownBy(scanIt::next).isInstanceOf(NoSuchElementException.class);
+
+            // deleteRange validation errors
+            assertThatThrownBy(() -> db.deleteRange(null, bytes("b"))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> db.deleteRange(bytes("a"), null)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> db.deleteRange(new byte[0], bytes("b"))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> db.deleteRange(bytes("a"), new byte[0])).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> db.deleteRange(bytes("z"), bytes("a"))).isInstanceOf(IllegalArgumentException.class);
+
+            // Unsupported WriteBatch implementation
+            WriteBatch foreignBatch = new WriteBatch() {
+                @Override public WriteBatch put(byte[] k, byte[] v) { return this; }
+                @Override public WriteBatch delete(byte[] k) { return this; }
+                @Override public WriteBatch deleteRange(byte[] f, byte[] t) { return this; }
+                @Override public int operationCount() { return 1; }
+                @Override public long byteSize() { return 1; }
+                @Override public boolean isEmpty() { return false; }
+                @Override public void clear() {}
+                @Override public void close() {}
+            };
+            assertThatThrownBy(() -> db.write(foreignBatch))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unsupported WriteBatch");
+        }
+
+        // Background compaction failure poisons the engine and surfaces in ensureOpen() and close()
+        Path dir2 = tempDir.resolve("edge-bg-poison");
+        Files.createDirectories(dir2);
+        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
+        DatabaseOptions compOpts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(256L)
+                .withCompactionTrigger(2);
+        RecoveryResult rec = new RecoveryManager(faultStorage, dir2, compOpts).recover();
+        DefaultStorageEngine poisonedEngine = new DefaultStorageEngine(faultStorage, dir2, compOpts, rec);
+
+        for (int i = 0; i < 6; i++) {
+            poisonedEngine.put(bytes("p1_" + i), bytes("v_" + "x".repeat(40)));
+        }
+        poisonedEngine.rotateMemTable();
+        poisonedEngine.flushImmutableMemTable();
+        poisonedEngine.awaitBackgroundTasks();
+
+        for (int i = 6; i < 12; i++) {
+            poisonedEngine.put(bytes("p2_" + i), bytes("v_" + "x".repeat(40)));
+        }
+        poisonedEngine.rotateMemTable();
+        // Force compaction to fail in background right after flush
+        poisonedEngine.flushImmutableMemTable();
+        poisonedEngine.awaitBackgroundTasks();
+
+        // Now trigger another table with atomicMove failing on background compaction
+        for (int i = 12; i < 18; i++) {
+            poisonedEngine.put(bytes("p3_" + i), bytes("v_" + "x".repeat(40)));
+        }
+        poisonedEngine.rotateMemTable();
+        poisonedEngine.flushImmutableMemTable();
+        poisonedEngine.awaitBackgroundTasks();
+        for (int i = 18; i < 24; i++) {
+            poisonedEngine.put(bytes("p4_" + i), bytes("v_" + "x".repeat(40)));
+        }
+        poisonedEngine.rotateMemTable();
+        poisonedEngine.flushImmutableMemTable();
+        faultStorage.failOnSyncDirectory(true);
+        poisonedEngine.scheduleCompaction();
+        poisonedEngine.awaitBackgroundTasks();
+        faultStorage.reset();
+
+        assertThatThrownBy(() -> poisonedEngine.get(bytes("p1_0")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        assertThatThrownBy(poisonedEngine::close)
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("Database closed with previous failure");
+    }
 }

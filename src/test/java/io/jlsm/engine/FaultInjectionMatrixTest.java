@@ -235,4 +235,119 @@ class FaultInjectionMatrixTest {
             assertThat(count).isIn(0, 4);
         }
     }
+
+    @Test
+    @DisplayName("FI-05: Fsync failure in SYNC mode rejects put() and rolls back WAL across rotation and reopen")
+    void testSyncFsyncFailureRollsBackAndSurvivesReopen() throws Exception {
+        Path testDir = Files.createTempDirectory(tempDir, "sync-fsync-fail-");
+        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.SYNC)
+                .withMemtableBytes(512L);
+
+        RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
+        try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec)) {
+            engine.put(bytes("k1"), bytes("v1"));
+            // Force a rotation so we also test post-rotation WAL fsync failure
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+            engine.put(bytes("k2"), bytes("v2"));
+
+            faultStorage.failOnFsync(true);
+            assertThatThrownBy(() -> engine.put(bytes("ghost_key"), bytes("ghost_val")))
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
+            faultStorage.reset();
+
+            assertThat(engine.get(bytes("ghost_key"))).isNull();
+            engine.put(bytes("k3"), bytes("v3"));
+        }
+
+        try (KVDatabase reopened = KVDatabase.open(testDir, options)) {
+            assertThat(asString(reopened.get(bytes("k1")))).isEqualTo("v1");
+            assertThat(asString(reopened.get(bytes("k2")))).isEqualTo("v2");
+            assertThat(reopened.get(bytes("ghost_key"))).isNull();
+            assertThat(asString(reopened.get(bytes("k3")))).isEqualTo("v3");
+        }
+    }
+
+    @Test
+    @DisplayName("FI-06: Disk full during put() rejects mutation and preserves pre-failure state on reopen")
+    void testDiskFullDuringPut() throws Exception {
+        Path testDir = Files.createTempDirectory(tempDir, "disk-full-put-");
+        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
+        DatabaseOptions options = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.SYNC);
+
+        RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
+        try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec)) {
+            engine.put(bytes("safe_key"), bytes("safe_val"));
+
+            faultStorage.setDiskFull(true);
+            assertThatThrownBy(() -> engine.put(bytes("dropped_key"), bytes("dropped_val")))
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
+            faultStorage.reset();
+
+            assertThat(asString(engine.get(bytes("safe_key")))).isEqualTo("safe_val");
+            assertThat(engine.get(bytes("dropped_key"))).isNull();
+        }
+
+        try (KVDatabase reopened = KVDatabase.open(testDir, options)) {
+            assertThat(asString(reopened.get(bytes("safe_key")))).isEqualTo("safe_val");
+            assertThat(reopened.get(bytes("dropped_key"))).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("Engine compaction MANIFEST failure preserves old live tables and recovers cleanly on reopen")
+    void testCompactionManifestFailureRecoversCleanly() throws Exception {
+        Path testDir = Files.createTempDirectory(tempDir, "compact-manifest-fail-");
+        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.SYNC)
+                .withMemtableBytes(256L)
+                .withCompactionTrigger(2);
+
+        RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
+        try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec)) {
+            for (int i = 0; i < 6; i++) {
+                engine.put(bytes("ck_" + i), bytes("val_" + i + "_" + "x".repeat(40)));
+            }
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+            // Wait for any background compaction triggered by flushes so we start from known live tables
+            engine.awaitBackgroundTasks();
+
+            // Write two more flushed tables without background compaction
+            for (int i = 6; i < 12; i++) {
+                engine.put(bytes("ck_" + i), bytes("val_" + i + "_" + "x".repeat(40)));
+            }
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+
+            int tablesBefore = engine.liveTables().size();
+            assertThat(tablesBefore).isGreaterThanOrEqualTo(1);
+
+            // Fail the directory sync / manifest commit phase during compaction:
+            // compactor buildSplit creates output sst (atomicMove #1), then engine commits MANIFEST and syncs directory.
+            faultStorage.failOnSyncDirectory(true);
+            try {
+                engine.performCompaction(true);
+            } catch (StorageException expected) {
+                assertThat(expected.code()).isEqualTo(ErrorCode.IO);
+            } finally {
+                faultStorage.reset();
+            }
+
+            for (int i = 0; i < 12; i++) {
+                assertThat(asString(engine.get(bytes("ck_" + i)))).startsWith("val_" + i + "_");
+            }
+        }
+
+        try (KVDatabase reopened = KVDatabase.open(testDir, options)) {
+            for (int i = 0; i < 12; i++) {
+                assertThat(asString(reopened.get(bytes("ck_" + i)))).startsWith("val_" + i + "_");
+            }
+        }
+    }
 }
