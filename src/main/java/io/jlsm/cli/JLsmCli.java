@@ -81,8 +81,8 @@ public final class JLsmCli {
         DatabaseOptions options = DatabaseOptions.defaults()
                 .withMemtableBytes(memtableBytes)
                 .withDurabilityMode(durabilityMode)
-                .withCompactionTrigger(compactionTrigger)
-                .withMaxLiveTables(Math.max(16, compactionTrigger * 2));
+                .withMaxLiveTables(Math.max(16, compactionTrigger * 2))
+                .withCompactionTrigger(compactionTrigger);
 
         try {
             Files.createDirectories(directory);
@@ -332,10 +332,9 @@ public final class JLsmCli {
                     out.println("Usage: backup <backupDir>");
                     return;
                 }
-                db.sync();
                 Path backupDir = Path.of(tokens.get(1));
-                StorageBackupManager mgr = new StorageBackupManager();
-                StorageBackupManager.BackupInfo info = mgr.createBackup(directory, backupDir);
+                db.backup(backupDir);
+                StorageBackupManager.BackupInfo info = StorageBackupManager.readMetadata(backupDir.resolve("BACKUP_META"));
                 out.printf(Locale.US, "OK [Backup '%s' created: %d files, %d bytes, epoch=%d, highSeq=%d]%n",
                         info.backupId(), info.entries().size(), info.totalBackupSizeBytes(),
                         info.epoch(), info.highSequence());

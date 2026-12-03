@@ -34,8 +34,8 @@ class CrashRecoveryKillTest {
         String javaHome = System.getProperty("java.home");
         String javaBin = Path.of(javaHome, "bin", "java").toString();
         String classpath = System.getProperty("java.class.path");
-        String projectClasses = Path.of("target/classes").toAbsolutePath().toString();
-        String testClasses = Path.of("target/test-classes").toAbsolutePath().toString();
+        String projectClasses = Path.of(KVDatabase.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        String testClasses = Path.of(CrashRecoveryKillTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
         String fullClasspath = projectClasses + File.pathSeparator + testClasses + File.pathSeparator + classpath;
 
         List<String> command = List.of(

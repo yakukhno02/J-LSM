@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -207,15 +208,19 @@ class DefaultMemTableTest {
         int perThread = 250;
         ExecutorService executor = Executors.newFixedThreadPool(threads);
         CountDownLatch latch = new CountDownLatch(threads);
+        CyclicBarrier startBarrier = new CyclicBarrier(threads);
 
         for (int t = 0; t < threads; t++) {
             final int threadId = t;
             executor.submit(() -> {
                 try {
+                    startBarrier.await();
                     for (int i = 0; i < perThread; i++) {
                         String k = String.format("key_%02d_%04d", threadId, i);
                         memTable.insert(key(k), putRecord(k, "val", i));
                     }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
                 } finally {
                     latch.countDown();
                 }

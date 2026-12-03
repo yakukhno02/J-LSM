@@ -288,4 +288,54 @@ class DefaultSnapshotTest {
             afterBatch.close();
         }
     }
+
+    @Test
+    @DisplayName("Snapshot reads from immutable memtable, filters future range tombstones, and handles closed scan iterator")
+    void testSnapshotImmutableMemTableAndEdgeBranches(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(1024L);
+        RecoveryResult rec = new RecoveryManager(new io.jlsm.internal.io.StandardStorageIO(), tempDir, options).recover();
+        try (DefaultStorageEngine engine = new DefaultStorageEngine(new io.jlsm.internal.io.StandardStorageIO(), tempDir, options, rec)) {
+            engine.put(bytes("a1"), bytes("v1"));
+            engine.put(bytes("b1"), bytes("v2"));
+            engine.deleteRange(bytes("x1"), bytes("x9"));
+            engine.rotateMemTable(); // moves activeMemTable -> immutableMemTable without flushing yet
+
+            try (DefaultSnapshot snap = (DefaultSnapshot) engine.snapshot()) {
+                assertThat(snap.isClosed()).isFalse();
+
+                // Mutate new active memtable with a future range delete and overwrite
+                engine.put(bytes("a1"), bytes("v1_new"));
+                engine.deleteRange(bytes("a0"), bytes("c0"));
+
+                assertThat(asString(snap.get(bytes("a1")))).isEqualTo("v1");
+                assertThat(asString(snap.get(bytes("b1")))).isEqualTo("v2");
+
+                List<String> keys = new ArrayList<>();
+                try (ClosableIterator<Entry> it = snap.scan(null, null)) {
+                    assertThat(it.hasNext()).isTrue();
+                    keys.add(asString(it.next().key()));
+                    it.close();
+                    assertThat(it.hasNext()).isFalse();
+                }
+                assertThat(keys).containsExactly("a1");
+            }
+        }
+
+        // Verify snapshot on immutable memtable when active memtable is non-empty and closed() flag works
+        Path dir2 = tempDir.resolve("snap-imm-2");
+        Files.createDirectories(dir2);
+        try (KVDatabase db = KVDatabase.open(dir2, options)) {
+            db.put(bytes("imm_k"), bytes("imm_v"));
+            db.deleteRange(bytes("d1"), bytes("d5"));
+            DefaultStorageEngine eng = (DefaultStorageEngine) db;
+            eng.rotateMemTable();
+            DefaultSnapshot snap = (DefaultSnapshot) db.snapshot();
+            assertThat(asString(snap.get(bytes("imm_k")))).isEqualTo("imm_v");
+            snap.close();
+            assertThat(snap.isClosed()).isTrue();
+            eng.flushImmutableMemTable();
+        }
+    }
 }

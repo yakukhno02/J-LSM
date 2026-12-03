@@ -8,6 +8,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -254,5 +255,119 @@ class DefaultManifestStoreTest {
         assertThatThrownBy(() -> store.commit(ManifestSnapshot.empty()))
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
+    }
+
+    @Test
+    @DisplayName("Torn write at every byte offset of a manifest frame recovers cleanly to previous snapshot")
+    void testTornWriteAtEveryByteOffset() throws Exception {
+        InMemoryChannelIO channel = new InMemoryChannelIO();
+        ManifestSnapshot s1 = new ManifestSnapshot(1L, 2L, 10L,
+                List.of(new WalMeta(1L, false)), List.of());
+        ManifestSnapshot s2 = new ManifestSnapshot(2L, 3L, 20L,
+                List.of(new WalMeta(1L, true), new WalMeta(2L, false)),
+                List.of(new TableMeta(1L, 1L, 10L, 5L, 4096L)));
+
+        long validOffset;
+        try (DefaultManifestStore store = DefaultManifestStore.open(channel, TEST_PATH, s1)) {
+            validOffset = store.writeOffset();
+            store.commit(s2);
+        }
+
+        byte[] full = channel.toByteArray();
+        for (int cut = (int) validOffset + 1; cut < full.length; cut++) {
+            byte[] truncated = Arrays.copyOf(full, cut);
+            InMemoryChannelIO tornChannel = new InMemoryChannelIO(truncated);
+            try (DefaultManifestStore reopened = DefaultManifestStore.open(tornChannel, TEST_PATH, ManifestSnapshot.empty())) {
+                assertThat(reopened.currentSnapshot()).isEqualTo(s1);
+                assertThat(tornChannel.size()).isEqualTo(validOffset);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Opens and validates manifest-minimal.bin fixture directly with DefaultManifestStore")
+    void testOpenManifestMinimalFixture() throws Exception {
+        byte[] fixtureBytes;
+        try (InputStream in = getClass().getResourceAsStream("/fixtures/manifest-minimal.bin")) {
+            assertThat(in).isNotNull();
+            fixtureBytes = in.readAllBytes();
+        }
+
+        InMemoryChannelIO channel = new InMemoryChannelIO(fixtureBytes);
+        try (DefaultManifestStore store = DefaultManifestStore.open(channel, TEST_PATH, ManifestSnapshot.empty())) {
+            ManifestSnapshot snap = store.currentSnapshot();
+            assertThat(snap.epoch()).isEqualTo(1L);
+            assertThat(snap.nextFileId()).isEqualTo(10L);
+            assertThat(snap.highSequence()).isEqualTo(100L);
+            assertThat(snap.wals()).containsExactly(new WalMeta(1L, true));
+            assertThat(snap.tables()).containsExactly(new TableMeta(2L, 1L, 50L, 10L, 4096L));
+        }
+    }
+
+    @Test
+    @DisplayName("Handles header-only manifest, unsupported version, corrupt tail CRC, and invalid payload bounds")
+    void testAdditionalCorruptionAndEdgePaths() throws Exception {
+        // 1. Unsupported version in header
+        ByteBuffer badVerBuf = ByteBuffer.allocate(DefaultManifestStore.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
+        badVerBuf.putInt(DefaultManifestStore.MANIFEST_MAGIC);
+        badVerBuf.putInt(99);
+        badVerBuf.putInt(0);
+        CRC32 verCrc = new CRC32();
+        verCrc.update(badVerBuf.array(), 0, 12);
+        badVerBuf.putInt((int) verCrc.getValue());
+        assertThatThrownBy(() -> DefaultManifestStore.open(new InMemoryChannelIO(badVerBuf.array()), TEST_PATH, ManifestSnapshot.empty()))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Unsupported MANIFEST version");
+
+        // 2. Header-only manifest without frames commits defaultSnapshot
+        ByteBuffer headerOnly = ByteBuffer.allocate(DefaultManifestStore.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
+        headerOnly.putInt(DefaultManifestStore.MANIFEST_MAGIC);
+        headerOnly.putInt(DefaultManifestStore.FORMAT_VERSION);
+        headerOnly.putInt(0);
+        CRC32 hdrCrc = new CRC32();
+        hdrCrc.update(headerOnly.array(), 0, 12);
+        headerOnly.putInt((int) hdrCrc.getValue());
+        ManifestSnapshot def = new ManifestSnapshot(7L, 8L, 9L, List.of(), List.of());
+        try (DefaultManifestStore store = DefaultManifestStore.open(new InMemoryChannelIO(headerOnly.array()), TEST_PATH, def)) {
+            assertThat(store.currentSnapshot()).isEqualTo(def);
+        }
+
+        // 3. EOF frame with corrupted CRC at last frame is truncated cleanly
+        InMemoryChannelIO ch = new InMemoryChannelIO();
+        ManifestSnapshot s1 = new ManifestSnapshot(1L, 2L, 10L, List.of(), List.of());
+        ManifestSnapshot s2 = new ManifestSnapshot(2L, 3L, 20L, List.of(), List.of());
+        long s1End;
+        try (DefaultManifestStore store = DefaultManifestStore.open(ch, TEST_PATH, s1)) {
+            s1End = store.writeOffset();
+            store.commit(s2);
+        }
+        byte[] corruptEofCrc = ch.toByteArray();
+        corruptEofCrc[corruptEofCrc.length - 1] ^= 0xFF;
+        InMemoryChannelIO eofCrcChannel = new InMemoryChannelIO(corruptEofCrc);
+        try (DefaultManifestStore reopened = DefaultManifestStore.open(eofCrcChannel, TEST_PATH, ManifestSnapshot.empty())) {
+            assertThat(reopened.currentSnapshot()).isEqualTo(s1);
+            assertThat(eofCrcChannel.size()).isEqualTo(s1End);
+        }
+
+        // 4. Mid-file frame with payloadLength < MIN_PAYLOAD_LEN throws CorruptedLogException
+        byte[] midSmallLen = ch.toByteArray();
+        ByteBuffer.wrap(midSmallLen).order(ByteOrder.BIG_ENDIAN).putInt(DefaultManifestStore.HEADER_SIZE, 4);
+        assertThatThrownBy(() -> DefaultManifestStore.open(new InMemoryChannelIO(midSmallLen), TEST_PATH, ManifestSnapshot.empty()))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Invalid payload length");
+
+        // 5. Payload count mismatch (walCount < 0) throws CorruptedLogException
+        InMemoryChannelIO chNeg = new InMemoryChannelIO();
+        try (DefaultManifestStore store = DefaultManifestStore.open(chNeg, TEST_PATH, s1)) {}
+        byte[] negCountBytes = chNeg.toByteArray();
+        int frameOffset = DefaultManifestStore.HEADER_SIZE;
+        int payloadLen = ByteBuffer.wrap(negCountBytes).order(ByteOrder.BIG_ENDIAN).getInt(frameOffset);
+        ByteBuffer.wrap(negCountBytes).order(ByteOrder.BIG_ENDIAN).putInt(frameOffset + 4 + 24, -1); // walCount = -1
+        CRC32 frameCrc = new CRC32();
+        frameCrc.update(negCountBytes, frameOffset, 4 + payloadLen);
+        ByteBuffer.wrap(negCountBytes).order(ByteOrder.BIG_ENDIAN).putInt(frameOffset + 4 + payloadLen, (int) frameCrc.getValue());
+        assertThatThrownBy(() -> DefaultManifestStore.open(new InMemoryChannelIO(negCountBytes), TEST_PATH, ManifestSnapshot.empty()))
+                .isInstanceOf(CorruptedLogException.class)
+                .hasMessageContaining("Negative walCount or tableCount");
     }
 }

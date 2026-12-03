@@ -210,6 +210,7 @@ public final class DefaultStorageEngine implements KVDatabase {
 
         deletesCount.incrementAndGet();
         memoryBudgetManager.checkBackpressure();
+        enforceStorageLimits();
 
         stateLock.lock();
         try {
@@ -234,6 +235,7 @@ public final class DefaultStorageEngine implements KVDatabase {
             putsCount.incrementAndGet();
         }
         memoryBudgetManager.checkBackpressure();
+        enforceStorageLimits();
 
         stateLock.lock();
         try {
@@ -303,6 +305,7 @@ public final class DefaultStorageEngine implements KVDatabase {
         }
 
         memoryBudgetManager.checkBackpressure();
+        enforceStorageLimits();
 
         stateLock.lock();
         try {
@@ -970,6 +973,113 @@ public final class DefaultStorageEngine implements KVDatabase {
             paths.add(table.path());
         }
         return paths;
+    }
+
+    long totalIndexBytes() {
+        stateLock.lock();
+        try {
+            return totalIndexBytesLocked();
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private long totalIndexBytesLocked() {
+        long total = 0L;
+        for (TableHandle handle : liveTables) {
+            if (handle instanceof DefaultTableHandle dth) {
+                total += dth.footer().indexLength();
+                if (dth.bloomFilter() != null) {
+                    total += dth.bloomFilter().serializedSizeBytes();
+                }
+            }
+        }
+        return total;
+    }
+
+    private int countSmallUncompactedTablesLocked() {
+        long threshold = (Compactor.DEFAULT_TARGET_FILE_SIZE * 3L) / 4L;
+        int count = 0;
+        for (TableHandle handle : liveTables) {
+            if (handle.fileSize() < threshold) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void enforceStorageLimits() throws StorageException {
+        boolean shouldAwait;
+        boolean overIndex;
+        boolean checkCompaction;
+
+        stateLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            boolean rotatingNow = activeMemTable.byteSize() >= options.memtableBytes()
+                    || memoryBudgetManager.isUnderMemoryPressure()
+                    || immutableMemTable != null;
+            overIndex = totalIndexBytesLocked() > options.maxIndexBytes();
+            boolean overLiveTables = rotatingNow && liveTables.size() >= options.maxLiveTables();
+            shouldAwait = (overLiveTables || overIndex) && isCompacting.get();
+            checkCompaction = overIndex
+                    || (overLiveTables && countSmallUncompactedTablesLocked() >= options.compactionTrigger());
+        } finally {
+            stateLock.unlock();
+        }
+
+        if (!shouldAwait && !checkCompaction) {
+            return;
+        }
+
+        if (shouldAwait) {
+            try {
+                awaitBackgroundTasks();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new StorageException(ErrorCode.INTERRUPTED, "Interrupted while awaiting storage limit compaction", e);
+            }
+        }
+
+        boolean runCompaction = false;
+        boolean forceFull = false;
+        stateLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            boolean stillOverIndex = totalIndexBytesLocked() > options.maxIndexBytes();
+            boolean stillOverSmallTables = liveTables.size() >= options.maxLiveTables()
+                    && countSmallUncompactedTablesLocked() >= options.compactionTrigger();
+            if (stillOverIndex) {
+                runCompaction = !liveTables.isEmpty();
+                forceFull = true;
+            } else if (stillOverSmallTables) {
+                runCompaction = compactionPlanner.plan(liveTables).isPresent();
+            }
+        } finally {
+            stateLock.unlock();
+        }
+
+        if (runCompaction) {
+            performCompaction(forceFull);
+        }
+
+        stateLock.lock();
+        try {
+            if (!closed) {
+                long currentIndexBytes = totalIndexBytesLocked();
+                if (currentIndexBytes > options.maxIndexBytes()) {
+                    throw new StorageException(ErrorCode.LIMIT_EXCEEDED,
+                            "Total SSTable index bytes (" + currentIndexBytes
+                                    + ") exceed maxIndexBytes (" + options.maxIndexBytes() + ")");
+                }
+            }
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     void ensureEngineOpen() throws StorageException {

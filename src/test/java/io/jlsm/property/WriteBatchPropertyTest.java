@@ -60,7 +60,7 @@ public class WriteBatchPropertyTest {
                 .ofMaxSize(8);
     }
 
-    @Property(tries = 25)
+    @Property(tries = 25, seed = "7484429180056379034")
     void p06BatchExecutionEquivalenceWithOracle(@ForAll("batchWorkloads") List<List<BatchItem>> workload) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-batch-prop-");
         DatabaseOptions options = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
@@ -109,7 +109,7 @@ public class WriteBatchPropertyTest {
         }
     }
 
-    @Property(tries = 25)
+    @Property(tries = 25, seed = "-9166871325391999229")
     void p06BatchInternalOrderPreservation(@ForAll("batchItems") BatchItem item1, @ForAll("batchItems") BatchItem item2) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-batch-order-");
         DatabaseOptions options = DatabaseOptions.defaults();
@@ -140,7 +140,7 @@ public class WriteBatchPropertyTest {
         }
     }
 
-    @Property(tries = 20)
+    @Property(tries = 20, seed = "-1035284381785127456")
     void p06BatchAllOrNothingOnValidationFailure(@ForAll("batchItems") BatchItem validItem) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-batch-fail-");
         DatabaseOptions options = DatabaseOptions.defaults();

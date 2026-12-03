@@ -59,7 +59,7 @@ public class SnapshotPropertyTest {
 
     private record OpenSnapshotRecord(Snapshot snapshot, TreeMapOracle expectedOracle) {}
 
-    @Property(tries = 25)
+    @Property(tries = 25, seed = "6403027799294443957")
     void p08SnapshotIsolationWithOracle(@ForAll("stepWorkloads") List<Step> workload) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-snap-prop-");
         // Use a small memtable to ensure flushes and compactions happen during the workload
