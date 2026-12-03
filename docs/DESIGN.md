@@ -87,6 +87,10 @@
 
 ```java
 public interface KVDatabase extends AutoCloseable {
+    static KVDatabase open(Path directory, DatabaseOptions options) throws StorageException {
+        return io.jlsm.engine.DatabaseFactory.open(directory, options);
+    }
+
     void put(byte[] key, byte[] value) throws StorageException;
     byte[] get(byte[] key) throws StorageException;
     void delete(byte[] key) throws StorageException;
@@ -147,7 +151,12 @@ public interface Snapshot extends AutoCloseable {
     void close();
 }
 
-public record Entry(byte[] key, byte[] value, boolean isTombstone) {}
+public final class Entry {
+    public Entry(byte[] key, byte[] value, boolean isTombstone) { ... } // defensive clone()
+    public byte[] key() { ... }
+    public byte[] value() { ... }
+    public boolean isTombstone() { ... }
+}
 ```
 
 
@@ -191,7 +200,7 @@ public interface DiskStorageReader {
 
 #### 5.4.1 Операція запису (put(key, value))
 
-1.  **Послідовний запис у WAL:** Формується бінарний фрейм: `[CRC32 (4 байти)][Тип: 0x01 (1 байт)][KeyLen (4 байти)][ValLen (4 байти)][Key][Value]`. Запис виконується в кінець поточного .wal файлу через FileChannel.write(). Відповідно до конфігурації викликається force(false) для негайного скидання на фізичний диск або операція буферизується ОС.
+1.  **Послідовний запис у WAL:** Після 32-байтового заголовка файлу (`JWAL`) формується бінарний фрейм: `[CRC32 (4 байти)][Sequence (8 байтів)][Тип: 0x01 (1 байт)][KeyLen (4 байти)][ValLen (4 байти)][Key][Value]`. Запис виконується в кінець поточного `.wal` файлу через `ChannelIO.write()`. Відповідно до конфігурації викликається `force(false)` для негайного скидання на фізичний диск або операція буферизується ОС.
 
 2.  **Вставка в MemTable:** Дані вставляються в активну MemTable (структура ConcurrentSkipListMap або TreeMap з ReadWriteLock) виключно після успішного підтвердження запису у WAL, що гарантує відсутність фантомних записів у RAM при аварії I/O. Ключі впорядковуються за беззнаковим байтовим порядком (Arrays.compareUnsigned).
 
@@ -201,7 +210,7 @@ public interface DiskStorageReader {
 
     - **Синхронний Flush:** під координацією рушія (`flushImmutableMemTable()`) Immutable MemTable синхронно скидається на диск через `SSTableFlusher.build()` у незмінний `.sst`, після чого оновлюється `MANIFEST` і старий `.wal` видаляється.
 
-    - За досягнення порогу таблиць (або рівнів у `LeveledCompactionPlanner`) у фоновому однопотоковому пулі планується та виконується **фонове ущільнення (Compaction)** через `DefaultCompactor`.
+    - За досягнення порогу таблиць (за замовчуванням `SizeTieredCompactionPlanner`, або `LeveledCompactionPlanner` через `DatabaseFactory.open(dir, options, planner)`) у фоновому однопотоковому пулі планується та виконується **фонове ущільнення (Compaction)** через `DefaultCompactor`.
 
 #### 5.4.2 Пакетний запис (write(WriteBatch) — Scope Extension Dev 1)
 
@@ -264,18 +273,20 @@ public interface DiskStorageReader {
 
 #### 5.4.7 Фонове ущільнення (Compaction)
 
-Однопотоковий фоновий виконавець (`Compactor`) зливає відібрані планувальником (`SizeTieredCompactionPlanner` або `LeveledCompactionPlanner`) файли SSTable в один чи кілька цільових файлів (`DefaultCompactor.build` / `buildSplit`) шляхом потокового K-way merge. Застарілі версії ключів видаляються, а Tombstones (у т.ч. `RangeTombstone`) остаточно знищуються лише тоді, коли ущільнення охоплює базове (найстаріше) покоління без винятків.
+Однопотоковий фоновий виконавець (`Compactor`) зливає відібрані планувальником (`SizeTieredCompactionPlanner` за замовчуванням або `LeveledCompactionPlanner` при передачі в `DatabaseFactory.open(dir, options, planner)`) файли SSTable в один чи кілька цільових файлів (`DefaultCompactor.build` / `buildSplit`) шляхом потокового K-way merge, повідомляючи планувальник через `CompactionPlanner.recordCompaction(...)`. Застарілі версії ключів видаляються, а Tombstones (у т.ч. `RangeTombstone`) остаточно знищуються лише тоді, коли ущільнення охоплює базове (найстаріше) покоління без винятків.
 
 
 ### 5.3 Формати зберігання даних
 
 #### Формат журналу попереднього запису (WAL)
 
-Усі операції записуються послідовно в кінець файла. Кожен запис містить чітку структуру та перевірочні дані:
+Файл `.wal` починається із загального 32-байтового заголовка (`Magic = 0x4A57414C "JWAL" | Version=1 | FileId (8B) | BlockSize=0 (4B) | Reserved=0 (4B) | HeaderSize=32 (4B) | HeaderCRC32 (4B)`). Далі операції записуються послідовно; кожен кадр містить:
 
-| **CRC32**            | **Тип запису** | **Довжина ключа** | **Довжина значення** | **Ключ**       | **Значення**   |
-|----------------------|----------------|-------------------|----------------------|----------------|----------------|
-| 4 байти (IEEE 802.3) | 1 байт (P/D)   | 4 байти           | 4 байти              | Змінна довжина | Змінна довжина |
+| **CRC32**            | **Sequence** | **Тип запису**      | **Довжина ключа / OpCount** | **Довжина значення / PayloadLen** | **Ключ / Payload** | **Значення**   |
+|----------------------|--------------|---------------------|-----------------------------|-----------------------------------|--------------------|----------------|
+| 4 байти (IEEE 802.3) | 8 байтів     | 1 байт (`0x01..04`) | 4 байти                     | 4 байти                           | Змінна довжина     | Змінна довжина |
+
+*CRC32* обчислюється від поля `Sequence` до кінця кадру.
 
 *Типи записів:* 
 - `0x01` — звичайне додавання/оновлення (PUT)
@@ -289,7 +300,8 @@ public interface DiskStorageReader {
 
 | Секція | Опис структури та вміст |
 | --- | --- |
-| Data Blocks (Блоки даних) | Послідовні блоки розміром ≤ 4 КБ кожен (Data Block 0, Data Block 1, ...). Кожен блок містить:<br>• Кількість записів (4 байти)<br>• Записи: Seq (8B) \| KeyLen (4B) \| ValLen (4B) \| Flags (1B) \| Key \| Value.<br>Прапорці (Flags): `0x00` (PUT), `0x01` (DELETE), `0x02` (RANGE_DELETE — Key містить fromKey, Value містить toKey). |
+| Common Header (Заголовок) | 32 байти: `Magic 0x4A535354 ("JSST", 4B) \| FormatVersion=1 (4B) \| FileId (8B) \| BlockSize=4096 (4B) \| Flags (4B, байти 20..23: 0x01=RANGE_TOMBSTONES_KNOWN, 0x02=HAS_RANGE_TOMBSTONES, 0 для legacy) \| HeaderSize=32 (4B) \| HeaderCRC32 (4B)`. |
+| Data Blocks (Блоки даних) | Послідовні блоки фіксованого розміру 4096 байтів кожен (Data Block 0, Data Block 1, ...). Кожен блок містить:<br>• Заголовок блоку: `recordCount` (4B) \| `usedBytes` (4B)<br>• Записи: `Seq (8B) \| KeyLen (4B) \| ValLen (4B) \| Flags (1B) \| Key \| Value`<br>Прапорці (Flags): `0x00` (PUT), `0x01` (DELETE), `0x02` (RANGE_DELETE — Key містить fromKey, Value містить toKey).<br>• Zero Padding до зміщення 4092 + `blockCRC32` (4B у байтах `4092..4095`). |
 | Bloom Filter Block | Блок фільтра Блума (Scope Extension Dev 2): бітовий масив ($m/n \approx 10$, $k=7$) між блоками даних та індексом |
 | Sparse Index Block (Рідкісний індекс) | Блок індексу для швидкого пошуку блоків даних:<br>• Кількість записів індексу (4 байти)<br>• Записи: Offset (8B) \| BlockSize (4B) \| FirstKeyLen (4B) \| FirstKeyBytes |
 | Footer (Підніжжя) | Фіксована кінцева секція (40 байтів):<br>• Index Offset (8B) \| Index Length (8B) \| Total Records (8B) \| Block Count (4B) \| Format Version (4B) \| Magic Number 0x4A4C534D (4B) \| Footer CRC32 (4B) |

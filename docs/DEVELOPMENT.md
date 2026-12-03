@@ -102,7 +102,9 @@ public interface KVDatabase extends AutoCloseable {
     static KVDatabase open(Path directory, DatabaseOptions options) throws StorageException {  
         // Делегує до внутрішнього фабричного методу Dev 1  
         return io.jlsm.engine.DatabaseFactory.open(directory, options);  
-    }
+    }  
+    // Перевантаження у DatabaseFactory.open(directory, options, compactionPlanner)
+    // дозволяє обрати стратегію (напр. LeveledCompactionPlanner; за замовчуванням SizeTieredCompactionPlanner).
 
     void put(byte[] key, byte[] value) throws StorageException;  
     byte[] get(byte[] key) throws StorageException;  
@@ -115,8 +117,17 @@ public interface KVDatabase extends AutoCloseable {
     // Діапазон [fromKey, toKey). null означає unbounded  
     ClosableIterator<Entry> scan(byte[] fromKey, byte[] toKey) throws StorageException;  
       
+    // Консистентний MVCC-знімок стану сховища (Scope Extension)
+    Snapshot snapshot() throws StorageException;
+
     // Примусовий fsync усіх незафіксованих буферів на диск  
     void sync() throws StorageException;  
+
+    // Гаряче резервне копіювання та телеметрія
+    default void backup(Path backupDirectory) throws StorageException {
+        throw new UnsupportedOperationException("Backup not supported");
+    }
+    default StorageMetrics metrics() throws StorageException { return null; }
       
     @Override  
     void close() throws StorageException;  
@@ -135,7 +146,16 @@ public interface WriteBatch extends AutoCloseable {
     WriteBatch deleteRange(byte[] fromKey, byte[] toKey);
     int operationCount();
     long byteSize();
+    boolean isEmpty();
     void clear();
+    @Override
+    void close();
+}
+
+public interface Snapshot extends AutoCloseable {
+    byte[] get(byte[] key) throws StorageException;
+    ClosableIterator<Entry> scan(byte[] fromKey, byte[] toKey) throws StorageException;
+    long sequenceNumber();
     @Override
     void close();
 }
@@ -331,9 +351,12 @@ public sealed interface InternalRecord permits InternalRecord.Put, InternalRecor
     }
 }
 
-public record RangeTombstone(ByteKey fromKey, ByteKey toKey, long sequence) {
+public record RangeTombstone(ByteKey fromKey, ByteKey toKey, long sequenceNumber) {
     public boolean covers(ByteKey targetKey, long targetSequence) {
-        return targetSequence <= sequence && fromKey.compareTo(targetKey) <= 0 && toKey.compareTo(targetKey) > 0;
+        return fromKey.compareTo(targetKey) <= 0 && targetKey.compareTo(toKey) < 0 && sequenceNumber > targetSequence;
+    }
+    public boolean containsKey(ByteKey targetKey) {
+        return fromKey.compareTo(targetKey) <= 0 && targetKey.compareTo(toKey) < 0;
     }
 }
 ```
@@ -447,6 +470,19 @@ public interface Compactor {
     // retainTombstones = true використовується лише при Recovery. У normal compaction = false!  
     Optional<TableMeta> build(long outputId, List<TableHandle> pinnedInputs, boolean retainTombstones)   
             throws StorageException;  
+
+    // Розбиття вихідного потоку на таблиці цільового розміру targetFileSizeBytes (Scope Extension)
+    default List<TableMeta> buildSplit(java.util.function.LongSupplier nextFileIdSupplier,
+            List<TableHandle> pinnedInputs, boolean retainTombstones, long targetFileSizeBytes)
+            throws StorageException { ... }
+}
+
+// Стратегія планування compaction (DefaultStorageEngine за замовчуванням створює
+// SizeTieredCompactionPlanner; LeveledCompactionPlanner передається через DatabaseFactory.open(..., planner))
+public interface CompactionPlanner {
+    Optional<CompactionPlan> plan(List<TableHandle> liveTables);
+    Optional<CompactionPlan> planFullCompaction(List<TableHandle> liveTables);
+    default void recordCompaction(CompactionPlan plan, List<TableHandle> newTables) {}
 }
 ```
 
@@ -472,7 +508,7 @@ public interface Compactor {
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
 |         Block Size (4 байти) [WAL: 0, SST: 4096]              |  
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
-|                      Reserved = 0 (4 байти)                   |  
+|     Reserved / Flags (4 байти) [WAL/legacy: 0, SST flags]     |  
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
 |                     Header Size = 32 (4 байти)                |  
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
@@ -495,13 +531,14 @@ public interface Compactor {
 ```
 
 * CRC32: обчислюється над усіма наступними байтами кадру: від `Sequence` до кінця `Val`.  
-* Type: `0x01` для PUT, `0x02` для DELETE, `0x03` для BATCH (Scope Extension Dev 1).  
+* Type: `0x01` для PUT, `0x02` для DELETE, `0x03` для BATCH (Scope Extension Dev 1), `0x04` для RANGE_DELETE (Scope Extension).  
 * Для DELETE поле `ValLen` обов'язково дорівнює 0, байти `Val` відсутні.  
+* Для кадру RANGE_DELETE (0x04): `KeyLen` = `FromKeyLen`, `ValLen` = `ToKeyLen`, за ними йдуть `FromKey` та `ToKey`.
 * Для кадру BATCH (0x03):
   * `Sequence` (8B) — початковий sequence number батчу.
   * `KeyLen` (4B) використовується як `OpCount` (кількість операцій у батчі).
   * `ValLen` (4B) використовується як `PayloadLength` (сумарний розмір серіалізованих записів батчу).
-  * Вміст Payload: `[OpType: 1B (0x01/0x02) | KeyLen: 4B | ValLen: 4B | KeyBytes | ValBytes] * OpCount`.
+  * Вміст Payload: `[OpType: 1B (0x01/0x02/0x04) | KeyLen: 4B | ValLen: 4B | KeyBytes | ValBytes] * OpCount`.
   * CRC32 обчислюється над усім кадром батчу. Пошкоджений хвіст логу усікається цілком (All-or-Nothing).
 
 ### 4.3 Формат SSTable
@@ -529,13 +566,13 @@ public interface Compactor {
 1. `recordCount` (4 байти, int) — кількість записів у блоці.  
 2. `usedBytes` (4 байти, int) — зміщення кінця корисних даних у блоці (від 8 до 4092).  
 3. Послідовність записів: `[Sequence(8B) | KeyLen(4B) | ValLen(4B) | Flags(1B) | Key | Value]`  
-   * Flags: `0x00 = PUT`, `0x01 = DELETE`.  
+   * Flags: `0x00 = PUT`, `0x01 = DELETE`, `0x02 = RANGE_DELETE` (`Key` містить `fromKey`, `Value` містить `toKey`).  
 4. Zero Padding: байти `0x00` від `usedBytes` до зміщення 4092.  
 5. `blockCRC32` (4 байти): зміщення 4092..4095. CRC32 обчислюється над першими 4092 байтами блоку!
 
 #### Структура Sparse Index:
 
-Розміщується одразу після останнього Data Block (зміщення 32 + N × 4096).
+Розміщується після останнього Data Block (та опційного Bloom Filter Block, якщо його увімкнено; точне зміщення задається в `Footer.indexOffset`).
 
 1. `blockCount` (4 байти, int) — кількість блоків $N$.  
 2. Для кожного блоку $i$ від $0$ до $N-1$:  
@@ -703,10 +740,10 @@ flowchart TD
    * Ініціалізувати `DefaultMergedIterator` (`PriorityQueue<CursorHead>`) з компаратором:  
      1. За зростанням `key` (`ByteKey` беззнаково).  
      2. При однакових ключах — за спаданням `sequence` (найновіша версія першою).  
-   * Під час кожного виклику `advance()`:  
-     * Отримати запис з найменшим ключем.  
-     * Пропустити (дедуплікувати) всі наступні записи з тим самим ключем і меншим `sequence`.  
-     * Перевірити затінення активними `RangeTombstone` (`Sequence <= RangeTombstone.sequence`) та фільтрувати точкові Tombstones, повертаючи `Entry(key, value, false)`.  
+    * Під час кожного виклику `advance()`:  
+      * Отримати запис з найменшим ключем.  
+      * Пропустити (дедуплікувати) всі наступні записи з тим самим ключем і меншим `sequence`.  
+      * Перевірити затінення активними `RangeTombstone` (`RangeTombstone.sequenceNumber > record.sequence`, а для `RangeDelete` — збереження не поглинутих діапазонів з тим самим `fromKey`) та фільтрувати точкові Tombstones, повертаючи `Entry(key, value, false)`.  
 3. **Закриття ітератора:**  
    * При виклику `iterator.close()` або досягненні EOF відпустити pins дискових таблиць (`unpin()`) і видалити ітератор з реєстру.
 
