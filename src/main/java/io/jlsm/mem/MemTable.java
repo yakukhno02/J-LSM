@@ -11,23 +11,17 @@ public interface MemTable {
     long insert(ByteKey key, InternalRecord record);
     Optional<InternalRecord> get(ByteKey key);
 
-    default Optional<InternalRecord> get(ByteKey key, long maxSequence) {
-        return get(key);
-    }
+    Optional<InternalRecord> get(ByteKey key, long maxSequence);
 
     RecordCursor scan(ByteKey fromKey, ByteKey toKey);
 
-    default RecordCursor scan(ByteKey fromKey, ByteKey toKey, long maxSequence) {
-        return scan(fromKey, toKey);
-    }
+    RecordCursor scan(ByteKey fromKey, ByteKey toKey, long maxSequence);
 
     default long deleteRange(ByteKey fromKey, ByteKey toKey, long sequence) {
         return insert(fromKey, InternalRecord.rangeDelete(fromKey, toKey, sequence));
     }
 
-    default List<InternalRecord.RangeDelete> rangeTombstones() {
-        return List.of();
-    }
+    List<InternalRecord.RangeDelete> rangeTombstones();
 
     long byteSize();
     boolean isEmpty();

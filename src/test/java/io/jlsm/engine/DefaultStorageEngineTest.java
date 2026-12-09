@@ -986,21 +986,6 @@ class DefaultStorageEngineTest {
             assertThatThrownBy(() -> db.deleteRange(new byte[0], bytes("b"))).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> db.deleteRange(bytes("a"), new byte[0])).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> db.deleteRange(bytes("z"), bytes("a"))).isInstanceOf(IllegalArgumentException.class);
-
-            // Unsupported WriteBatch implementation
-            WriteBatch foreignBatch = new WriteBatch() {
-                @Override public WriteBatch put(byte[] k, byte[] v) { return this; }
-                @Override public WriteBatch delete(byte[] k) { return this; }
-                @Override public WriteBatch deleteRange(byte[] f, byte[] t) { return this; }
-                @Override public int operationCount() { return 1; }
-                @Override public long byteSize() { return 1; }
-                @Override public boolean isEmpty() { return false; }
-                @Override public void clear() {}
-                @Override public void close() {}
-            };
-            assertThatThrownBy(() -> db.write(foreignBatch))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Unsupported WriteBatch");
         }
 
         // Background compaction failure poisons the engine and surfaces in ensureOpen() and close()

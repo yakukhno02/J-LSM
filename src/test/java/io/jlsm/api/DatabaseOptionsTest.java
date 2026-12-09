@@ -19,6 +19,7 @@ class DatabaseOptionsTest {
         assertThat(options.maxSnapshotBytes()).isEqualTo(8L * 1024 * 1024);
         assertThat(options.maxIndexBytes()).isEqualTo(32L * 1024 * 1024);
         assertThat(options.maxLiveTables()).isEqualTo(16);
+        assertThat(options.compactionStrategy()).isEqualTo(CompactionStrategy.SIZE_TIERED);
     }
 
     @Test
@@ -27,6 +28,8 @@ class DatabaseOptionsTest {
         DatabaseOptions d = DatabaseOptions.defaults();
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new DatabaseOptions(null, 100, 4, 4, 100, 100, 16))
+                .isInstanceOf(NullPointerException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> d.withCompactionStrategy(null))
                 .isInstanceOf(NullPointerException.class);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> d.withMemtableBytes(0))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -52,7 +55,8 @@ class DatabaseOptionsTest {
                 .withMaxOpenScans(10)
                 .withMaxSnapshotBytes(2048)
                 .withMaxIndexBytes(4096)
-                .withMaxLiveTables(20);
+                .withMaxLiveTables(20)
+                .withCompactionStrategy(CompactionStrategy.LEVELED);
 
         assertThat(d.durabilityMode()).isEqualTo(DurabilityMode.BUFFERED);
         assertThat(d.memtableBytes()).isEqualTo(1024L);
@@ -61,6 +65,7 @@ class DatabaseOptionsTest {
         assertThat(d.maxSnapshotBytes()).isEqualTo(2048L);
         assertThat(d.maxIndexBytes()).isEqualTo(4096L);
         assertThat(d.maxLiveTables()).isEqualTo(20);
+        assertThat(d.compactionStrategy()).isEqualTo(CompactionStrategy.LEVELED);
         assertThat(d.isSyncDurability()).isFalse();
         assertThat(DatabaseOptions.defaults().isSyncDurability()).isTrue();
         assertThat(d.totalEstimatedMemoryUsage()).isEqualTo(1024L * 2 + 2048L + 4096L);

@@ -70,5 +70,10 @@ class StorageMetricsTest {
         StorageMetrics overBudget = new StorageMetrics(1, 0, 0, 0, 150, 0, 150, 100, 0, 0, 0, 0, 0, 0, 0, 1);
         assertThat(overBudget.memoryUtilization()).isEqualTo(1.0);
         assertThat(overBudget.isMemoryPressured()).isTrue();
+        assertThat(overBudget.backgroundCleanupFailures()).isZero();
+
+        StorageMetrics withCleanupFailures = new StorageMetrics(
+                1, 2, 3, 4, 10, 20, 30, 100, 1, 200, 50, 0, 1, 1, 0, 10, 3L);
+        assertThat(withCleanupFailures.backgroundCleanupFailures()).isEqualTo(3L);
     }
 }

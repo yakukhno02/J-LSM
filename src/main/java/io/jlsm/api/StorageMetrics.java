@@ -18,8 +18,36 @@ public record StorageMetrics(
         long flushCount,
         long compactionCount,
         long backpressureWaitNanos,
-        long highSequence
+        long highSequence,
+        long backgroundCleanupFailures
 ) {
+
+    public StorageMetrics(
+            long putsCount,
+            long getsCount,
+            long deletesCount,
+            long scansCount,
+            long activeMemTableBytes,
+            long immutableMemTableBytes,
+            long totalMemoryBytes,
+            long maxMemoryBudgetBytes,
+            int liveTablesCount,
+            long totalSSTableBytes,
+            long totalWalBytes,
+            int activeScansCount,
+            long flushCount,
+            long compactionCount,
+            long backpressureWaitNanos,
+            long highSequence
+    ) {
+        this(
+                putsCount, getsCount, deletesCount, scansCount,
+                activeMemTableBytes, immutableMemTableBytes, totalMemoryBytes, maxMemoryBudgetBytes,
+                liveTablesCount, totalSSTableBytes, totalWalBytes, activeScansCount,
+                flushCount, compactionCount, backpressureWaitNanos, highSequence,
+                0L
+        );
+    }
 
     public double memoryUtilization() {
         if (maxMemoryBudgetBytes <= 0) {
@@ -55,7 +83,6 @@ public record StorageMetrics(
         }
         return (double) (getsCount + scansCount) / (double) total;
     }
-
 
     public String toSummaryString() {
         return String.format(

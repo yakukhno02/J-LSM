@@ -3,6 +3,7 @@ package io.jlsm.compaction;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
@@ -196,6 +197,7 @@ class LeveledCompactionPlannerTest {
             @Override public Optional<ByteKey> lastKey() throws io.jlsm.api.StorageException {
                 throw new io.jlsm.api.StorageException(io.jlsm.api.ErrorCode.CORRUPTION, "corrupt last block");
             }
+            @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
             @Override public void close() {}
         };
         List<TableHandle> l0Failing = List.of(
@@ -350,7 +352,7 @@ class LeveledCompactionPlannerTest {
         planner.assignLevel(1L, 0);
         planner.assignLevel(2L, 0);
 
-        CompactionPlan plan = new CompactionPlan(List.of(in1, in2), 4096L, false, true, 0);
+        CompactionPlan plan = new CompactionPlan(List.of(in1, in2), 4096L, true, 0);
 
         TableHandle out1 = stubTable(10L, 1L, 15L, 5L, 150L, "a", "m");
         TableHandle out2 = stubTable(11L, 16L, 20L, 5L, 150L, "n", "z");
@@ -507,6 +509,7 @@ class LeveledCompactionPlannerTest {
             @Override public Optional<ByteKey> lastKey() {
                 return lastKey == null ? Optional.empty() : Optional.of(ByteKey.copyOf(lastKey.getBytes(StandardCharsets.UTF_8)));
             }
+            @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
             @Override public void close() {}
         };
     }

@@ -7,6 +7,7 @@ import io.jlsm.internal.io.ChannelIO;
 import io.jlsm.internal.io.ChannelIOUtils;
 import io.jlsm.internal.model.BatchOperation;
 import io.jlsm.internal.model.RecordKind;
+import io.jlsm.internal.model.RecordLimits;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -20,7 +21,7 @@ public final class DefaultWalWriter implements WalWriter {
     public static final int WAL_MAGIC = 0x4A57414C; // ASCII: "JWAL"
     public static final int FORMAT_VERSION = 1;
     public static final int HEADER_SIZE = 32;
-    public static final int MAX_KEY_VALUE_TOTAL_BYTES = 4063;
+    public static final int MAX_KEY_VALUE_TOTAL_BYTES = RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES;
 
     public static final byte TYPE_PUT = 0x01;
     public static final byte TYPE_DELETE = 0x02;
@@ -98,7 +99,11 @@ public final class DefaultWalWriter implements WalWriter {
             value = null;
         }
 
-        validateCombinedLength(keyLen, valLen);
+        if (kind == RecordKind.RANGE_DELETE) {
+            RecordLimits.validateRangeBoundsLength(keyLen, valLen);
+        } else {
+            RecordLimits.validateKeyValueLength(keyLen, valLen);
+        }
 
         int payloadLen = 8 + 1 + 4 + 4 + keyLen + valLen;
         ByteBuffer frameBuf = createFrameBuffer(payloadLen, sequence, type, keyLen, valLen);
@@ -124,7 +129,11 @@ public final class DefaultWalWriter implements WalWriter {
             Objects.requireNonNull(op, "batch operation cannot be null");
             int keyLen = op.rawKey().length;
             int valLen = (hasPayloadValue(op.kind()) && op.rawValue() != null) ? op.rawValue().length : 0;
-            validateCombinedLength(keyLen, valLen);
+            if (op.kind() == RecordKind.RANGE_DELETE) {
+                RecordLimits.validateRangeBoundsLength(keyLen, valLen);
+            } else {
+                RecordLimits.validateKeyValueLength(keyLen, valLen);
+            }
             batchPayloadLen += (1 + 4 + 4 + keyLen + valLen);
         }
 
@@ -148,13 +157,6 @@ public final class DefaultWalWriter implements WalWriter {
         }
 
         return writeFrame(frameBuf, payloadLenAfterCrc, startSequence, true);
-    }
-
-    private static void validateCombinedLength(int keyLen, int valLen) {
-        if ((long) keyLen + valLen > MAX_KEY_VALUE_TOTAL_BYTES) {
-            throw new IllegalArgumentException("Combined key and value length (" + (keyLen + valLen)
-                    + ") exceeds maximum allowed limit of " + MAX_KEY_VALUE_TOTAL_BYTES + " bytes");
-        }
     }
 
     private static ByteBuffer createFrameBuffer(int payloadLen, long sequence, byte type, int int1, int int2) {

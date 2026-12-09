@@ -59,12 +59,15 @@ class DefaultDiskStorageReaderTest {
     }
 
     @Test
-    @DisplayName("Covers DiskStorageReader default maxSequence overloads")
+    @DisplayName("Covers DiskStorageReader maxSequence overloads and boundary pruning")
     void testDiskStorageReaderDefaultOverloads() throws Exception {
         ByteKey k = key("a");
         DiskStorageReader delegate = new DiskStorageReader() {
             @Override public Optional<InternalRecord> search(List<TableHandle> tables, ByteKey key) {
                 return Optional.of(put("a", "v", 5L));
+            }
+            @Override public Optional<InternalRecord> search(List<TableHandle> tables, ByteKey key, long maxSequence) {
+                return search(tables, key);
             }
             @Override public RecordCursor scanDisk(List<TableHandle> tables, ByteKey fromKey, ByteKey toKey) {
                 return new RecordCursor() {
@@ -72,6 +75,9 @@ class DefaultDiskStorageReaderTest {
                     @Override public InternalRecord current() { throw new IllegalStateException(); }
                     @Override public void close() {}
                 };
+            }
+            @Override public RecordCursor scanDisk(List<TableHandle> tables, ByteKey fromKey, ByteKey toKey, long maxSequence) {
+                return scanDisk(tables, fromKey, toKey);
             }
         };
         assertThat(delegate.search(List.of(), k, 100L)).isPresent();
@@ -321,17 +327,6 @@ class DefaultDiskStorageReaderTest {
             assertThat(scannedAt30.get(0).sequence()).isEqualTo(30L);
             assertThat(scannedAt30.get(1).sequence()).isEqualTo(20L);
 
-            // 4. Custom DiskStorageReader interface default methods delegation
-            DiskStorageReader customReader = new DiskStorageReader() {
-                @Override
-                public Optional<InternalRecord> search(List<TableHandle> pinned, ByteKey k) throws io.jlsm.api.StorageException {
-                    return reader.search(pinned, k);
-                }
-                @Override
-                public RecordCursor scanDisk(List<TableHandle> pinned, ByteKey from, ByteKey to) throws io.jlsm.api.StorageException {
-                    return reader.scanDisk(pinned, from, to);
-                }
-            };
             // 5. Inverted range fromKey > toKey returns EmptyRecordCursor
             try (RecordCursor emptyRange = reader.scanDisk(tables, key("z"), key("a"))) {
                 assertThat(emptyRange.advance()).isFalse();

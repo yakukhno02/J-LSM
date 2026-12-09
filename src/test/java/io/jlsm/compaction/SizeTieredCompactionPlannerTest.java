@@ -3,6 +3,7 @@ package io.jlsm.compaction;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
@@ -226,11 +227,11 @@ class SizeTieredCompactionPlannerTest {
         assertThatThrownBy(() -> new SizeTieredCompactionPlanner(4, 8, 4096L, 1024L, 0.5, 1.0))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        assertThatThrownBy(() -> new CompactionPlan(List.of(), 4096L, false, true, 0))
+        assertThatThrownBy(() -> new CompactionPlan(List.of(), 4096L, true, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new CompactionPlan(List.of(stubTable(1L, 1L, 2L, 1L, 100L)), 0L, false, true, 0))
+        assertThatThrownBy(() -> new CompactionPlan(List.of(stubTable(1L, 1L, 2L, 1L, 100L)), 0L, true, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new CompactionPlan(List.of(stubTable(1L, 1L, 2L, 1L, 100L)), 4096L, false, true, -1))
+        assertThatThrownBy(() -> new CompactionPlan(List.of(stubTable(1L, 1L, 2L, 1L, 100L)), 4096L, true, -1))
                 .isInstanceOf(IllegalArgumentException.class);
 
         SizeTieredCompactionPlanner defaultPlanner = new SizeTieredCompactionPlanner();
@@ -311,6 +312,7 @@ class SizeTieredCompactionPlannerTest {
             @Override public boolean isClosed() { return false; }
             @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
             @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { throw new UnsupportedOperationException(); }
+            @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
             @Override public void close() {}
         };
     }

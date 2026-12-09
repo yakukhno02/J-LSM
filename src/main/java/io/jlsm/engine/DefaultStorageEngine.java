@@ -300,9 +300,7 @@ public final class DefaultStorageEngine implements KVDatabase {
         if (batch.isEmpty()) {
             throw new IllegalArgumentException("batch cannot be empty");
         }
-        if (!(batch instanceof DefaultWriteBatch defaultBatch)) {
-            throw new IllegalArgumentException("Unsupported WriteBatch implementation: " + batch.getClass().getName());
-        }
+        DefaultWriteBatch defaultBatch = (DefaultWriteBatch) batch;
 
         memoryBudgetManager.checkBackpressure();
         enforceStorageLimits();

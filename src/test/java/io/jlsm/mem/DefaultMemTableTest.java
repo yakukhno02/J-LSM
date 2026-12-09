@@ -39,13 +39,16 @@ class DefaultMemTableTest {
     }
 
     @Test
-    @DisplayName("Covers MemTable default methods and clear()/maxSequence boundary behavior")
+    @DisplayName("Covers MemTable deleteRange delegation and clear()/maxSequence boundary behavior")
     void testMemTableDefaultMethodsAndClearAndBounds() throws StorageException {
         java.util.List<InternalRecord> inserted = new java.util.ArrayList<>();
         MemTable minimal = new MemTable() {
             @Override public long insert(ByteKey key, InternalRecord record) { inserted.add(record); return 1L; }
             @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.of(putRecord("k", "v", 1L)); }
+            @Override public Optional<InternalRecord> get(ByteKey key, long maxSequence) { return get(key); }
             @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new DefaultMemTable().scan(fromKey, toKey); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey, long maxSequence) { return scan(fromKey, toKey); }
+            @Override public List<InternalRecord.RangeDelete> rangeTombstones() { return List.of(); }
             @Override public long byteSize() { return 0; }
             @Override public boolean isEmpty() { return true; }
             @Override public void clear() {}

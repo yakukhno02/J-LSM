@@ -1,7 +1,12 @@
 package io.jlsm.api;
 
 /**
- * A consistent point-in-time view of the database.
+ * A consistent point-in-time MVCC view of the database.
+ *
+ * <p>Callers must close the snapshot (e.g. via try-with-resources) to release pinned SSTable
+ * handles and snapshot memory budget. Keys must be non-null and non-empty ({@code IllegalArgumentException}).
+ * Iterators opened from a closed snapshot or after {@link KVDatabase#close()} fail with
+ * {@link StorageException} ({@link ErrorCode#CLOSED}).
  */
 public interface Snapshot extends AutoCloseable {
 
