@@ -5,7 +5,6 @@ import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.io.StorageIO;
-import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.manifest.DefaultManifestStore;
 import io.jlsm.manifest.ManifestSnapshot;
 import io.jlsm.manifest.TableMeta;
@@ -58,23 +57,31 @@ public final class StorageDiagnostics {
 
         ManifestSnapshot snapshot = ManifestSnapshot.empty();
         int tornFrames = 0;
-        try (ChannelIO channel = storageIO.openReadWrite(manifestPath)) {
-            try (DefaultManifestStore manifestStore = DefaultManifestStore.open(channel, manifestPath, snapshot)) {
-                snapshot = manifestStore.currentSnapshot();
+        try (ChannelIO channel = storageIO.openRead(manifestPath)) {
+            DefaultManifestStore.InspectionResult inspection =
+                    DefaultManifestStore.inspectReadOnly(channel, manifestPath);
+            snapshot = inspection.snapshot();
+            tornFrames += inspection.tornFrames();
+            if (inspection.tornFrames() > 0) {
+                warnings.add("Torn trailing frame detected in MANIFEST (read-only inspection did not repair)");
             }
         } catch (StorageException e) {
-            errors.add("Failed to read MANIFEST catalog: " + e.getMessage());
-            return new IntegrityReport(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, warnings, errors);
+            if (e.code() == ErrorCode.IO) {
+                errors.add(e.getMessage());
+            } else {
+                errors.add("Failed to read MANIFEST catalog: " + e.getMessage());
+            }
+            return new IntegrityReport(false, 0, 0, 0, 0, 0, 0, 0, 0, tornFrames, warnings, errors);
         } catch (IOException e) {
             errors.add("I/O error opening MANIFEST: " + e.getMessage());
-            return new IntegrityReport(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, warnings, errors);
+            return new IntegrityReport(false, 0, 0, 0, 0, 0, 0, 0, 0, tornFrames, warnings, errors);
         }
 
         Set<Long> manifestTableIds = new HashSet<>();
         int verifiedTables = 0;
         for (TableMeta tableMeta : snapshot.tables()) {
             manifestTableIds.add(tableMeta.tableId());
-            Path sstPath = directory.resolve(String.format("%06d.sst", tableMeta.tableId()));
+            Path sstPath = directory.resolve(RecoveryManager.sstFileName(tableMeta.tableId()));
             if (!Files.exists(sstPath)) {
                 errors.add("Referenced SSTable file missing on disk: " + sstPath);
                 continue;
@@ -109,13 +116,12 @@ public final class StorageDiagnostics {
 
             try (ChannelIO channel = storageIO.openRead(walPath);
                  DefaultWalReader reader = DefaultWalReader.open(channel, walPath)) {
-                long recordsInWal = 0L;
-                try (RecordCursor cursor = reader.openCursor()) {
-                    while (cursor.advance()) {
-                        recordsInWal++;
-                    }
+                DefaultWalReader.WalInspection walInspection = reader.inspectReadOnly();
+                verifiedWalRecords += walInspection.recordCount();
+                tornFrames += walInspection.tornFrames();
+                if (walInspection.tornFrames() > 0) {
+                    warnings.add("Torn trailing frame detected in WAL: " + walPath);
                 }
-                verifiedWalRecords += recordsInWal;
                 verifiedWals++;
             } catch (Exception e) {
                 errors.add(String.format("Corrupted WAL file %s: %s", walPath, e.getMessage()));
@@ -191,9 +197,8 @@ public final class StorageDiagnostics {
         }
 
         ManifestSnapshot snapshot;
-        try (ChannelIO channel = storageIO.openRead(manifestPath);
-             DefaultManifestStore store = DefaultManifestStore.open(channel, manifestPath, ManifestSnapshot.empty())) {
-            snapshot = store.currentSnapshot();
+        try (ChannelIO channel = storageIO.openRead(manifestPath)) {
+            snapshot = DefaultManifestStore.inspectReadOnly(channel, manifestPath).snapshot();
         } catch (Exception e) {
             throw new StorageException(ErrorCode.IO, "Failed reading manifest during orphan cleanup", e);
         }

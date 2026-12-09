@@ -100,6 +100,8 @@ $RECYCLE.BIN/
 *.sst.tmp
 MANIFEST
 MANIFEST.tmp
+!src/**/manifest/
+!src/**/manifest/**
 LOCK
 BACKUP_META
 data/

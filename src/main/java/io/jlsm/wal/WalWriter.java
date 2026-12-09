@@ -14,6 +14,11 @@ public interface WalWriter extends AutoCloseable {
     }
 
     long appendBatch(long startSequence, List<BatchOperation> operations) throws StorageException;
+
+    default long bytesWritten() {
+        return 0L;
+    }
+
     void sync() throws StorageException;
     @Override
     void close() throws StorageException;

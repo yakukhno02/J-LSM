@@ -14,6 +14,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -106,7 +107,7 @@ class DefaultManifestStoreTest {
         InMemoryChannelIO channel = new InMemoryChannelIO();
         ManifestSnapshot init = new ManifestSnapshot(1L, 2L, 100L,
                 List.of(new WalMeta(1L, false)),
-                List.of(new TableMeta(10L, 1L, 50L, 25L, 4096L))
+                List.of(new TableMeta(10L, 1L, 50L, 25L, 4096L, 2))
         );
 
         try (DefaultManifestStore store = DefaultManifestStore.open(channel, TEST_PATH, init)) {
@@ -130,13 +131,16 @@ class DefaultManifestStoreTest {
     }
 
     @Test
-    @DisplayName("Reopening existing manifest restores the latest snapshot")
+    @DisplayName("Reopening existing manifest restores latest snapshot including TableMeta levels")
     void testReopenExisting() throws Exception {
         InMemoryChannelIO channel = new InMemoryChannelIO();
         ManifestSnapshot s1 = new ManifestSnapshot(1L, 2L, 10L, List.of(), List.of());
         ManifestSnapshot s2 = new ManifestSnapshot(2L, 5L, 50L,
                 List.of(new WalMeta(1L, true), new WalMeta(2L, false)),
-                List.of(new TableMeta(100L, 1L, 20L, 10L, 4096L))
+                List.of(
+                        new TableMeta(100L, 1L, 20L, 10L, 4096L, 0),
+                        new TableMeta(101L, 21L, 50L, 15L, 8192L, 3)
+                )
         );
 
         try (DefaultManifestStore store = DefaultManifestStore.open(channel, TEST_PATH, s1)) {
@@ -146,6 +150,7 @@ class DefaultManifestStoreTest {
         InMemoryChannelIO reopenChannel = new InMemoryChannelIO(channel.toByteArray());
         try (DefaultManifestStore store = DefaultManifestStore.open(reopenChannel, TEST_PATH, ManifestSnapshot.empty())) {
             assertThat(store.currentSnapshot()).isEqualTo(s2);
+            assertThat(store.currentSnapshot().tables().get(1).level()).isEqualTo(3);
         }
     }
 
@@ -217,6 +222,12 @@ class DefaultManifestStoreTest {
         byte[] tornBytes = Arrays.copyOf(channel.toByteArray(), (int) validOffset + 7);
         InMemoryChannelIO tornChannel = new InMemoryChannelIO(tornBytes);
 
+        // inspectReadOnly does NOT mutate the channel
+        DefaultManifestStore.InspectionResult inspection =
+                DefaultManifestStore.inspectReadOnly(new InMemoryChannelIO(tornBytes), TEST_PATH);
+        assertThat(inspection.snapshot()).isEqualTo(s1);
+        assertThat(inspection.tornFrames()).isEqualTo(1);
+
         try (DefaultManifestStore store = DefaultManifestStore.open(tornChannel, TEST_PATH, ManifestSnapshot.empty())) {
             assertThat(store.currentSnapshot()).isEqualTo(s1);
             assertThat(tornChannel.size()).isEqualTo(validOffset);
@@ -265,7 +276,7 @@ class DefaultManifestStoreTest {
                 List.of(new WalMeta(1L, false)), List.of());
         ManifestSnapshot s2 = new ManifestSnapshot(2L, 3L, 20L,
                 List.of(new WalMeta(1L, true), new WalMeta(2L, false)),
-                List.of(new TableMeta(1L, 1L, 10L, 5L, 4096L)));
+                List.of(new TableMeta(1L, 1L, 10L, 5L, 4096L, 1)));
 
         long validOffset;
         try (DefaultManifestStore store = DefaultManifestStore.open(channel, TEST_PATH, s1)) {
@@ -300,7 +311,7 @@ class DefaultManifestStoreTest {
             assertThat(snap.nextFileId()).isEqualTo(10L);
             assertThat(snap.highSequence()).isEqualTo(100L);
             assertThat(snap.wals()).containsExactly(new WalMeta(1L, true));
-            assertThat(snap.tables()).containsExactly(new TableMeta(2L, 1L, 50L, 10L, 4096L));
+            assertThat(snap.tables()).containsExactly(new TableMeta(2L, 1L, 50L, 10L, 4096L, 0));
         }
     }
 
@@ -369,5 +380,22 @@ class DefaultManifestStoreTest {
         assertThatThrownBy(() -> DefaultManifestStore.open(new InMemoryChannelIO(negCountBytes), TEST_PATH, ManifestSnapshot.empty()))
                 .isInstanceOf(CorruptedLogException.class)
                 .hasMessageContaining("Negative walCount or tableCount");
+    }
+
+    @Test
+    @DisplayName("WalList rejects duplicate IDs and multiple unsealed WALs and supports state transitions")
+    void testWalListInvariants() {
+        assertThatThrownBy(() -> WalList.of(List.of(new WalMeta(1L, true), new WalMeta(1L, false))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate walId");
+
+        assertThatThrownBy(() -> WalList.of(List.of(new WalMeta(1L, false), new WalMeta(2L, false))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at most one unsealed");
+
+        WalList list = WalList.empty().sealAndAdd(1L).sealAndAdd(2L);
+        assertThat(list.entries()).containsExactly(new WalMeta(1L, true), new WalMeta(2L, false));
+        assertThat(list.requireActiveId()).isEqualTo(2L);
+        assertThat(list.withoutIds(Set.of(1L)).entries()).containsExactly(new WalMeta(2L, false));
     }
 }

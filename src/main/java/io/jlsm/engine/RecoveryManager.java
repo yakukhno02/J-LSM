@@ -11,19 +11,22 @@ import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.manifest.DefaultManifestStore;
 import io.jlsm.manifest.ManifestSnapshot;
 import io.jlsm.manifest.ManifestStore;
+import io.jlsm.manifest.WalList;
 import io.jlsm.manifest.WalMeta;
 import io.jlsm.mem.DefaultMemTable;
 import io.jlsm.mem.MemTable;
 import io.jlsm.wal.DefaultWalReader;
-import io.jlsm.wal.DefaultWalWriter;
+import io.jlsm.wal.WalLog;
 import io.jlsm.wal.WalWriter;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 public final class RecoveryManager {
 
@@ -44,44 +47,47 @@ public final class RecoveryManager {
         LockHandle lockHandle = acquireLock();
         boolean success = false;
         ManifestStore manifestStore = null;
+        WalWriter activeWalWriter = null;
+        Throwable primaryFailure = null;
 
         try {
-            StorageDiagnostics.cleanupOrphanFiles(storageIO, directory);
+            Path manifestPath = directory.resolve(MANIFEST_FILE_NAME);
+            boolean manifestExisted = Files.exists(manifestPath);
 
             manifestStore = openManifestStore();
-            ManifestSnapshot snapshot = manifestStore.currentSnapshot();
+            if (manifestExisted) {
+                StorageDiagnostics.cleanupOrphanFiles(storageIO, directory);
+            }
 
+            ManifestSnapshot snapshot = manifestStore.currentSnapshot();
             MemTable memTable = new DefaultMemTable();
-            long maxRecoveredSeq = replayWals(snapshot, memTable);
-            long highSequence = Math.max(snapshot.highSequence(), maxRecoveredSeq);
+
+            ReplaySummary replay = replayWals(snapshot, memTable);
+            long highSequence = Math.max(snapshot.highSequence(), replay.highestSeq());
 
             long activeWalId = snapshot.nextFileId();
             long nextFileId = activeWalId + 1;
             long nextEpoch = snapshot.epoch() + 1;
 
             memTable.attachWalId(activeWalId);
-            WalWriter activeWalWriter = createActiveWal(activeWalId);
+            activeWalWriter = WalLog.createActiveWriter(storageIO, directory, activeWalId, options.durabilityMode());
 
-            List<WalMeta> updatedWals = new ArrayList<>();
-            for (WalMeta wal : snapshot.wals()) {
-                if (!wal.isSealed()) {
-                    updatedWals.add(new WalMeta(wal.walId(), true));
-                } else {
-                    updatedWals.add(wal);
-                }
-            }
-            updatedWals.add(new WalMeta(activeWalId, false));
+            WalList nextWals = snapshot.walList()
+                    .withoutIds(replay.emptyPriorWalIds())
+                    .sealAndAdd(activeWalId);
 
             ManifestSnapshot nextSnapshot = new ManifestSnapshot(
                     nextEpoch,
                     nextFileId,
                     highSequence,
-                    updatedWals,
+                    nextWals.entries(),
                     snapshot.tables()
             );
 
             manifestStore.commit(nextSnapshot);
             storageIO.syncDirectory(directory);
+
+            int cleanupFailures = WalLog.deleteRetiredFiles(storageIO, directory, replay.emptyPriorWalIds());
 
             success = true;
             return new RecoveryResult(
@@ -91,22 +97,43 @@ public final class RecoveryManager {
                     memTable,
                     activeWalWriter,
                     highSequence,
-                    activeWalId
+                    activeWalId,
+                    cleanupFailures
             );
 
         } catch (IOException e) {
-            throw new StorageException(ErrorCode.IO, "I/O failure during recovery in " + directory, e);
+            StorageException se = new StorageException(ErrorCode.IO, "I/O failure during recovery in " + directory, e);
+            primaryFailure = se;
+            throw se;
+        } catch (Throwable t) {
+            primaryFailure = t;
+            throw t;
         } finally {
             if (!success) {
+                if (activeWalWriter != null) {
+                    try {
+                        activeWalWriter.close();
+                    } catch (Throwable closeEx) {
+                        if (primaryFailure != null) {
+                            primaryFailure.addSuppressed(closeEx);
+                        }
+                    }
+                }
                 if (manifestStore != null) {
                     try {
                         manifestStore.close();
-                    } catch (Exception ignored) {
+                    } catch (Throwable closeEx) {
+                        if (primaryFailure != null) {
+                            primaryFailure.addSuppressed(closeEx);
+                        }
                     }
                 }
                 try {
                     lockHandle.close();
-                } catch (Exception ignored) {
+                } catch (Throwable closeEx) {
+                    if (primaryFailure != null) {
+                        primaryFailure.addSuppressed(closeEx);
+                    }
                 }
             }
         }
@@ -131,16 +158,19 @@ public final class RecoveryManager {
         }
     }
 
-    private long replayWals(ManifestSnapshot snapshot, MemTable memTable) throws StorageException {
+    private record ReplaySummary(long highestSeq, Set<Long> emptyPriorWalIds) {}
+
+    private ReplaySummary replayWals(ManifestSnapshot snapshot, MemTable memTable) throws StorageException {
         long highestSeq = 0L;
+        Set<Long> emptyPriorWalIds = new HashSet<>();
 
         List<WalMeta> walsToReplay = snapshot.wals().stream()
                 .sorted(Comparator.comparingLong(WalMeta::walId))
                 .toList();
 
         for (WalMeta wal : walsToReplay) {
-            memTable.attachWalId(wal.walId());
             Path walPath = directory.resolve(walFileName(wal.walId()));
+            long replayedInWal = 0L;
             try {
                 ChannelIO channel = storageIO.openReadWrite(walPath);
                 try (DefaultWalReader reader = DefaultWalReader.open(channel, walPath)) {
@@ -149,7 +179,11 @@ public final class RecoveryManager {
                     try (RecordCursor cursor = reader.openCursor()) {
                         while (cursor.advance()) {
                             InternalRecord record = cursor.current();
-                            memTable.insert(record.key(), record);
+                            if (replayedInWal == 0L) {
+                                memTable.attachWalId(wal.walId());
+                            }
+                            memTable.insert(record.key(), record, Long.MIN_VALUE);
+                            replayedInWal++;
                             if (record.sequence() > highestSeq) {
                                 highestSeq = record.sequence();
                             }
@@ -159,19 +193,19 @@ public final class RecoveryManager {
             } catch (IOException e) {
                 throw new StorageException(ErrorCode.IO, "Failed to replay WAL file: " + walPath, e);
             }
+            if (replayedInWal == 0L) {
+                emptyPriorWalIds.add(wal.walId());
+            }
         }
 
-        return highestSeq;
-    }
-
-    private WalWriter createActiveWal(long walId) throws StorageException, IOException {
-        Path walPath = directory.resolve(walFileName(walId));
-        storageIO.deleteIfExists(walPath);
-        ChannelIO channel = storageIO.createNew(walPath);
-        return DefaultWalWriter.create(channel, walId, options.durabilityMode());
+        return new ReplaySummary(highestSeq, emptyPriorWalIds);
     }
 
     public static String walFileName(long fileId) {
-        return String.format("%06d.wal", fileId);
+        return WalLog.walFileName(fileId);
+    }
+
+    public static String sstFileName(long fileId) {
+        return String.format("%06d.sst", fileId);
     }
 }

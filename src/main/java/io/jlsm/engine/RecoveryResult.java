@@ -15,7 +15,8 @@ public record RecoveryResult(
         MemTable activeMemTable,
         WalWriter activeWalWriter,
         long highSequence,
-        long activeWalId
+        long activeWalId,
+        long initialCleanupFailures
 ) {
     public RecoveryResult {
         Objects.requireNonNull(lockHandle, "lockHandle cannot be null");
@@ -23,5 +24,17 @@ public record RecoveryResult(
         Objects.requireNonNull(manifestSnapshot, "manifestSnapshot cannot be null");
         Objects.requireNonNull(activeMemTable, "activeMemTable cannot be null");
         Objects.requireNonNull(activeWalWriter, "activeWalWriter cannot be null");
+    }
+
+    public RecoveryResult(
+            LockHandle lockHandle,
+            ManifestStore manifestStore,
+            ManifestSnapshot manifestSnapshot,
+            MemTable activeMemTable,
+            WalWriter activeWalWriter,
+            long highSequence,
+            long activeWalId
+    ) {
+        this(lockHandle, manifestStore, manifestSnapshot, activeMemTable, activeWalWriter, highSequence, activeWalId, 0L);
     }
 }

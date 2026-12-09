@@ -1,15 +1,17 @@
 package io.jlsm.engine;
 
+import io.jlsm.api.CorruptedLogException;
 import io.jlsm.api.DatabaseOptions;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
+import io.jlsm.internal.io.ChannelIO;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.io.StorageIO;
 import io.jlsm.internal.model.BatchOperation;
-import java.util.List;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordKind;
+import io.jlsm.manifest.DefaultManifestStore;
 import io.jlsm.manifest.ManifestSnapshot;
 import io.jlsm.manifest.WalMeta;
 import io.jlsm.wal.DefaultWalWriter;
@@ -20,8 +22,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -263,6 +267,130 @@ class RecoveryManagerTest {
             res2.activeWalWriter().close();
             res2.manifestStore().close();
             res2.lockHandle().close();
+        }
+    }
+
+    @Test
+    @DisplayName("Bug #10 & Bug #19: corrupt MANIFEST throws CORRUPTION directly and torn MANIFEST is repaired before orphan cleanup")
+    void testManifestCorruptMagicAndTornCleanupOrdering(@TempDir Path tempDir) throws Exception {
+        StorageIO storageIO = new StandardStorageIO();
+        DatabaseOptions options = DatabaseOptions.defaults();
+
+        // 1. Corrupt MANIFEST magic -> CORRUPTION (not wrapped in IO by cleanupOrphanFiles)
+        Path badDir = tempDir.resolve("bad-magic");
+        Files.createDirectories(badDir);
+        byte[] badManifest = new byte[DefaultManifestStore.HEADER_SIZE];
+        badManifest[0] = 0x12;
+        badManifest[1] = 0x34;
+        Files.write(badDir.resolve(RecoveryManager.MANIFEST_FILE_NAME), badManifest);
+
+        RecoveryManager badManager = new RecoveryManager(storageIO, badDir, options);
+        assertThatThrownBy(badManager::recover)
+                .isInstanceOf(CorruptedLogException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 2. Torn MANIFEST frame at EOF -> truncated cleanly before orphan cleanup
+        Path tornDir = tempDir.resolve("torn-manifest");
+        Files.createDirectories(tornDir);
+        RecoveryResult r1 = new RecoveryManager(storageIO, tornDir, options).recover();
+        r1.activeWalWriter().close();
+        r1.manifestStore().close();
+        r1.lockHandle().close();
+
+        Path manifestPath = tornDir.resolve(RecoveryManager.MANIFEST_FILE_NAME);
+        byte[] committedManifest = Files.readAllBytes(manifestPath);
+
+        // Append a torn second snapshot frame at EOF + leave an orphan .sst referenced only in uncommitted state
+        byte[] tornAppend = new byte[committedManifest.length + 12];
+        System.arraycopy(committedManifest, 0, tornAppend, 0, committedManifest.length);
+        tornAppend[committedManifest.length] = 0x7F;
+        Files.write(manifestPath, tornAppend);
+        Path orphanSst = tornDir.resolve(RecoveryManager.sstFileName(99L));
+        Files.write(orphanSst, bytes("uncommitted-table"));
+
+        RecoveryResult r2 = new RecoveryManager(storageIO, tornDir, options).recover();
+        try {
+            assertThat(Files.exists(orphanSst)).isFalse();
+            assertThat(Files.size(manifestPath)).isGreaterThanOrEqualTo(committedManifest.length);
+        } finally {
+            r2.activeWalWriter().close();
+            r2.manifestStore().close();
+            r2.lockHandle().close();
+        }
+    }
+
+    @Test
+    @DisplayName("Bug #12: Repeated open/close without writes retires and deletes prior empty WALs")
+    void testRepeatedEmptyReopensBoundWalFiles(@TempDir Path tempDir) throws Exception {
+        StorageIO storageIO = new StandardStorageIO();
+        DatabaseOptions options = DatabaseOptions.defaults();
+
+        // First boot writes 1 record into WAL 1
+        RecoveryResult first = new RecoveryManager(storageIO, tempDir, options).recover();
+        first.activeWalWriter().append(1L, RecordKind.PUT, bytes("k1"), bytes("v1"));
+        first.activeWalWriter().close();
+        first.manifestStore().close();
+        first.lockHandle().close();
+
+        // 20 subsequent empty reopens should never leave > 2 WAL files or > 2 manifest WAL entries
+        for (int i = 0; i < 20; i++) {
+            RecoveryResult res = new RecoveryManager(storageIO, tempDir, options).recover();
+            try {
+                assertThat(res.manifestSnapshot().wals()).hasSizeLessThanOrEqualTo(2);
+            } finally {
+                res.activeWalWriter().close();
+                res.manifestStore().close();
+                res.lockHandle().close();
+            }
+        }
+
+        int walFiles = 0;
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(tempDir, "*.wal")) {
+            for (Path ignored : ds) {
+                walFiles++;
+            }
+        }
+        assertThat(walFiles).isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("Sabotage #08: Replays multi-WAL catalog in ascending walId order regardless of manifest list order")
+    void testMultiWalReplayAscendingOrder(@TempDir Path tempDir) throws Exception {
+        StorageIO storageIO = new StandardStorageIO();
+        DatabaseOptions options = DatabaseOptions.defaults();
+        Path manifestPath = tempDir.resolve(RecoveryManager.MANIFEST_FILE_NAME);
+
+        // Create WAL 10 (older seq) and WAL 20 (newer seq) overwriting the same key
+        try (ChannelIO ch20 = storageIO.createNew(tempDir.resolve(RecoveryManager.walFileName(20L)));
+             DefaultWalWriter w20 = DefaultWalWriter.create(ch20, 20L, options.durabilityMode())) {
+            w20.append(2L, RecordKind.PUT, bytes("sameKey"), bytes("newer"));
+        }
+        try (ChannelIO ch10 = storageIO.createNew(tempDir.resolve(RecoveryManager.walFileName(10L)));
+             DefaultWalWriter w10 = DefaultWalWriter.create(ch10, 10L, options.durabilityMode())) {
+            w10.append(1L, RecordKind.PUT, bytes("sameKey"), bytes("older"));
+        }
+
+        // Write manifest with WALs listed out of ascending order (20 before 10)
+        ManifestSnapshot reversed = new ManifestSnapshot(
+                1L, 30L, 2L,
+                List.of(new WalMeta(20L, true), new WalMeta(10L, false)),
+                List.of()
+        );
+        try (ChannelIO ch = storageIO.createNew(manifestPath);
+             DefaultManifestStore store = DefaultManifestStore.open(ch, manifestPath, ManifestSnapshot.empty())) {
+            store.commit(reversed);
+        }
+
+        RecoveryResult recovered = new RecoveryManager(storageIO, tempDir, options).recover();
+        try {
+            assertThat(recovered.highSequence()).isEqualTo(2L);
+            Optional<InternalRecord> val = recovered.activeMemTable().get(key("sameKey"));
+            assertThat(val).isPresent();
+            assertThat(val.get().value()).isEqualTo(bytes("newer"));
+        } finally {
+            recovered.activeWalWriter().close();
+            recovered.manifestStore().close();
+            recovered.lockHandle().close();
         }
     }
 }

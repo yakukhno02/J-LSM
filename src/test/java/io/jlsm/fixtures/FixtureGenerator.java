@@ -180,7 +180,7 @@ public final class FixtureGenerator {
         int headerCrcValue = (int) headerCrc.getValue();
         headerBuf.putInt(headerCrcValue);
 
-        ByteBuffer payloadBuf = ByteBuffer.allocate(81).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer payloadBuf = ByteBuffer.allocate(85).order(ByteOrder.BIG_ENDIAN);
         payloadBuf.putLong(1L); // epoch
         payloadBuf.putLong(10L); // nextFileId
         payloadBuf.putLong(100L); // highSequence
@@ -193,17 +193,18 @@ public final class FixtureGenerator {
         payloadBuf.putLong(50L); // maxSeq
         payloadBuf.putLong(10L); // recordCount
         payloadBuf.putLong(4096L); // fileSize
+        payloadBuf.putInt(0); // level
 
-        ByteBuffer frameBuf = ByteBuffer.allocate(4 + 81 + 4).order(ByteOrder.BIG_ENDIAN);
-        frameBuf.putInt(81);
+        ByteBuffer frameBuf = ByteBuffer.allocate(4 + 85 + 4).order(ByteOrder.BIG_ENDIAN);
+        frameBuf.putInt(85);
         frameBuf.put(payloadBuf.array());
 
         CRC32 frameCrc = new CRC32();
-        frameCrc.update(frameBuf.array(), 0, 85);
+        frameCrc.update(frameBuf.array(), 0, 89);
         int frameCrcValue = (int) frameCrc.getValue();
         frameBuf.putInt(frameCrcValue);
 
-        ByteBuffer manifestBuf = ByteBuffer.allocate(16 + 89).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer manifestBuf = ByteBuffer.allocate(16 + 93).order(ByteOrder.BIG_ENDIAN);
         manifestBuf.put(headerBuf.array());
         manifestBuf.put(frameBuf.array());
         return manifestBuf.array();
