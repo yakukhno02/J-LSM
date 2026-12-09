@@ -145,11 +145,9 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
                 selected = selected.subList(0, maxTablesPerTier);
             }
             boolean includesBase = (bestBucket.startIndex() == 0);
-            boolean retainTombstones = !includesBase;
             return Optional.of(new CompactionPlan(
                     selected,
                     targetFileSizeBytes,
-                    retainTombstones,
                     includesBase,
                     bestTierIndex
             ));
@@ -162,7 +160,6 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
         return Optional.of(new CompactionPlan(
                 prefix,
                 targetFileSizeBytes,
-                false,
                 true,
                 0
         ));
@@ -181,7 +178,6 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
         return Optional.of(new CompactionPlan(
                 ordered,
                 targetFileSizeBytes,
-                false,
                 true,
                 0
         ));

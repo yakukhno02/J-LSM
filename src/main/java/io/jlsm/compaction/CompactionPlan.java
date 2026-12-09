@@ -8,9 +8,9 @@ import java.util.Objects;
 /**
  * Immutable execution plan selected by a {@link CompactionPlanner}, describing which subset
  * of live {@link TableHandle} instances to merge, the target output file size for SSTable splitting,
- * and whether tombstones can be safely purged.
+ * and whether the compaction covers the oldest (base) generation.
  *
- * <p>Tombstone purging rule: tombstones may ONLY be purged ({@code retainTombstones == false})
+ * <p>Tombstone purging rule: tombstones may ONLY be purged ({@code retainTombstones() == false})
  * when the compaction includes the oldest generation of SSTables in the database
  * ({@code includesBaseGeneration == true}), guaranteeing no shadowed older key versions exist
  * in uncompacted older tables.
@@ -18,7 +18,6 @@ import java.util.Objects;
 public record CompactionPlan(
         List<TableHandle> selectedTables,
         long targetFileSizeBytes,
-        boolean retainTombstones,
         boolean includesBaseGeneration,
         int tierIndex
 ) {
@@ -37,6 +36,14 @@ public record CompactionPlan(
             throw new IllegalArgumentException("tierIndex cannot be negative: " + tierIndex);
         }
         selectedTables = List.copyOf(selectedTables);
+    }
+
+    /**
+     * Derived from {@link #includesBaseGeneration()}: tombstones must be retained whenever older
+     * uncompacted tables exist outside this plan.
+     */
+    public boolean retainTombstones() {
+        return !includesBaseGeneration;
     }
 
     /**

@@ -23,6 +23,10 @@ public interface TableHandle extends AutoCloseable {
     Optional<InternalRecord> get(ByteKey key) throws StorageException;
     RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException;
 
+    /**
+     * Fast-path membership hint (typically backed by a Bloom filter). Implementations without
+     * a Bloom filter may fall back to {@code true}.
+     */
     default boolean mightContain(ByteKey key) {
         return true;
     }
@@ -35,9 +39,7 @@ public interface TableHandle extends AutoCloseable {
         return Optional.empty();
     }
 
-    default List<RangeTombstone> rangeTombstones() throws StorageException {
-        return List.of();
-    }
+    List<RangeTombstone> rangeTombstones() throws StorageException;
 
     @Override
     void close();

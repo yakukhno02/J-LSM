@@ -241,7 +241,6 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
         return Optional.of(new CompactionPlan(
                 sorted,
                 targetFileSizeBytes,
-                false,
                 true,
                 0
         ));
@@ -300,7 +299,6 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
         return Optional.of(new CompactionPlan(
                 ordered,
                 targetFileSizeBytes,
-                !includesBase,
                 includesBase,
                 tierIndex
         ));
