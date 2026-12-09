@@ -2,11 +2,11 @@ package io.jlsm.engine;
 
 import io.jlsm.api.WriteBatch;
 import io.jlsm.internal.model.BatchOperation;
+import io.jlsm.internal.model.RecordLimits;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 
 public final class DefaultWriteBatch implements WriteBatch {
 
@@ -19,8 +19,11 @@ public final class DefaultWriteBatch implements WriteBatch {
     @Override
     public WriteBatch put(byte[] key, byte[] value) {
         ensureOpen();
-        Objects.requireNonNull(key, "key cannot be null");
-        Objects.requireNonNull(value, "value cannot be null");
+        RecordLimits.validateNonEmptyKey(key, "key");
+        if (value == null) {
+            throw new IllegalArgumentException("value cannot be null for put()");
+        }
+        RecordLimits.validateKeyValueLength(key.length, value.length);
         BatchOperation op = BatchOperation.put(key, value);
         operations.add(op);
         totalBytes += op.byteSize();
@@ -30,7 +33,8 @@ public final class DefaultWriteBatch implements WriteBatch {
     @Override
     public WriteBatch delete(byte[] key) {
         ensureOpen();
-        Objects.requireNonNull(key, "key cannot be null");
+        RecordLimits.validateNonEmptyKey(key, "key");
+        RecordLimits.validateKeyValueLength(key.length, 0);
         BatchOperation op = BatchOperation.delete(key);
         operations.add(op);
         totalBytes += op.byteSize();
@@ -40,8 +44,9 @@ public final class DefaultWriteBatch implements WriteBatch {
     @Override
     public WriteBatch deleteRange(byte[] fromKey, byte[] toKey) {
         ensureOpen();
-        Objects.requireNonNull(fromKey, "fromKey cannot be null");
-        Objects.requireNonNull(toKey, "toKey cannot be null");
+        RecordLimits.validateNonEmptyKey(fromKey, "fromKey");
+        RecordLimits.validateNonEmptyKey(toKey, "toKey");
+        RecordLimits.validateRangeBoundsLength(fromKey.length, toKey.length);
         BatchOperation op = BatchOperation.deleteRange(fromKey, toKey);
         operations.add(op);
         totalBytes += op.byteSize();

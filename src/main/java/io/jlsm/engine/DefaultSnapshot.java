@@ -2,12 +2,14 @@ package io.jlsm.engine;
 
 import io.jlsm.api.ClosableIterator;
 import io.jlsm.api.Entry;
+import io.jlsm.api.ErrorCode;
 import io.jlsm.api.Snapshot;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
+import io.jlsm.internal.model.RecordLimits;
 import io.jlsm.mem.MemTable;
 import io.jlsm.merge.DefaultMergedIterator;
 import io.jlsm.sst.DiskStorageReader;
@@ -19,6 +21,8 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -33,7 +37,10 @@ public final class DefaultSnapshot implements Snapshot {
     private final MemTable immutableMemTable;
     private final List<TableHandle> pinnedTables;
     private final DiskStorageReader diskStorageReader;
+    private final long pinnedBytes;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Set<ManagedIterator> openIterators = ConcurrentHashMap.newKeySet();
+    private volatile boolean databaseClosed;
 
     DefaultSnapshot(
             DefaultStorageEngine engine,
@@ -43,53 +50,70 @@ public final class DefaultSnapshot implements Snapshot {
             List<TableHandle> pinnedTables,
             DiskStorageReader diskStorageReader
     ) {
+        this(engine, sequenceNumber, activeMemTable, immutableMemTable, pinnedTables, diskStorageReader, 0L);
+    }
+
+    DefaultSnapshot(
+            DefaultStorageEngine engine,
+            long sequenceNumber,
+            MemTable activeMemTable,
+            MemTable immutableMemTable,
+            List<TableHandle> pinnedTables,
+            DiskStorageReader diskStorageReader,
+            long pinnedBytes
+    ) {
         this.engine = Objects.requireNonNull(engine, "engine cannot be null");
         this.sequenceNumber = sequenceNumber;
         this.activeMemTable = Objects.requireNonNull(activeMemTable, "activeMemTable cannot be null");
         this.immutableMemTable = immutableMemTable;
         this.pinnedTables = Objects.requireNonNull(pinnedTables, "pinnedTables cannot be null");
         this.diskStorageReader = Objects.requireNonNull(diskStorageReader, "diskStorageReader cannot be null");
+        this.pinnedBytes = Math.max(0L, pinnedBytes);
     }
 
     @Override
     public byte[] get(byte[] key) throws StorageException {
-        if (key == null || key.length == 0) {
-            throw new IllegalArgumentException("Key cannot be null or empty");
-        }
+        RecordLimits.validateNonEmptyKey(key, "key");
+        RecordLimits.validateKeyValueLength(key.length, 0);
         ensureOpen();
         engine.ensureEngineOpen();
 
         ByteKey byteKey = ByteKey.copyOf(key);
-
-        // 1. Check active memtable with snapshot sequence filter
-        Optional<InternalRecord> rec = activeMemTable.get(byteKey, sequenceNumber);
-        if (rec.isPresent()) {
-            return extractValue(rec.get());
-        }
-
-        // 2. Check immutable memtable if captured
-        if (immutableMemTable != null) {
-            rec = immutableMemTable.get(byteKey, sequenceNumber);
-            if (rec.isPresent()) {
-                return extractValue(rec.get());
-            }
-        }
-
-        // 3. Check pinned SSTables with snapshot sequence filter
-        Optional<InternalRecord> diskRec = diskStorageReader.search(pinnedTables, byteKey, sequenceNumber);
-        return diskRec.map(this::extractValue).orElse(null);
+        Optional<InternalRecord> resolved = DefaultStorageEngine.resolveRecord(
+                activeMemTable,
+                immutableMemTable,
+                pinnedTables,
+                diskStorageReader,
+                byteKey,
+                sequenceNumber
+        );
+        return resolved.map(this::extractValue).orElse(null);
     }
 
     @Override
     public ClosableIterator<Entry> scan(byte[] fromKey, byte[] toKey) throws StorageException {
+        if (fromKey != null) {
+            RecordLimits.validateNonEmptyKey(fromKey, "fromKey");
+            RecordLimits.validateKeyValueLength(fromKey.length, 0);
+        }
+        if (toKey != null) {
+            RecordLimits.validateNonEmptyKey(toKey, "toKey");
+            RecordLimits.validateKeyValueLength(toKey.length, 0);
+        }
         ensureOpen();
         engine.ensureEngineOpen();
 
         ByteKey from = fromKey != null ? ByteKey.copyOf(fromKey) : null;
         ByteKey to = toKey != null ? ByteKey.copyOf(toKey) : null;
 
-        if (from != null && to != null && from.compareTo(to) > 0) {
-            return new EmptyClosableIterator();
+        if (from != null && to != null && from.compareTo(to) >= 0) {
+            SnapshotEmptyIterator emptyIt = new SnapshotEmptyIterator(openIterators);
+            openIterators.add(emptyIt);
+            if (databaseClosed) {
+                emptyIt.markDatabaseClosed();
+                throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+            }
+            return emptyIt;
         }
 
         List<RecordCursor> cursors = new ArrayList<>();
@@ -125,7 +149,13 @@ public final class DefaultSnapshot implements Snapshot {
         cursors.add(diskCursor);
 
         DefaultMergedIterator merged = new DefaultMergedIterator(cursors, false, rangeTombstones);
-        return new SnapshotScanIterator(merged);
+        SnapshotScanIterator scanIterator = new SnapshotScanIterator(merged, openIterators);
+        openIterators.add(scanIterator);
+        if (databaseClosed) {
+            scanIterator.markDatabaseClosed();
+            throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+        }
+        return scanIterator;
     }
 
     @Override
@@ -133,9 +163,25 @@ public final class DefaultSnapshot implements Snapshot {
         return sequenceNumber;
     }
 
+    long pinnedBytes() {
+        return pinnedBytes;
+    }
+
+    void markDatabaseClosed() {
+        databaseClosed = true;
+        for (ManagedIterator it : List.copyOf(openIterators)) {
+            it.markDatabaseClosed();
+        }
+    }
+
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            for (ManagedIterator it : List.copyOf(openIterators)) {
+                try {
+                    it.close();
+                } catch (Exception ignored) {}
+            }
             for (TableHandle handle : pinnedTables) {
                 handle.unpin();
             }
@@ -161,17 +207,35 @@ public final class DefaultSnapshot implements Snapshot {
         return val != null ? Arrays.copyOf(val, val.length) : new byte[0];
     }
 
-    private static final class SnapshotScanIterator implements ClosableIterator<Entry> {
+    private sealed interface ManagedIterator extends ClosableIterator<Entry>
+            permits SnapshotScanIterator, SnapshotEmptyIterator {
+        void markDatabaseClosed();
+    }
+
+    private static final class SnapshotScanIterator implements ManagedIterator {
         private final DefaultMergedIterator merged;
+        private final Set<ManagedIterator> openIterators;
         private Entry nextEntry;
         private boolean iterClosed;
+        private volatile boolean databaseClosed;
 
-        private SnapshotScanIterator(DefaultMergedIterator merged) {
+        private SnapshotScanIterator(DefaultMergedIterator merged, Set<ManagedIterator> openIterators) {
             this.merged = merged;
+            this.openIterators = openIterators;
+        }
+
+        @Override
+        public synchronized void markDatabaseClosed() {
+            if (!iterClosed) {
+                databaseClosed = true;
+            }
         }
 
         @Override
         public synchronized boolean hasNext() throws StorageException {
+            if (databaseClosed) {
+                throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+            }
             if (iterClosed) {
                 return false;
             }
@@ -190,6 +254,9 @@ public final class DefaultSnapshot implements Snapshot {
 
         @Override
         public synchronized Entry next() throws StorageException {
+            if (databaseClosed) {
+                throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+            }
             if (!hasNext()) {
                 throw new NoSuchElementException("No more entries in scan");
             }
@@ -202,23 +269,50 @@ public final class DefaultSnapshot implements Snapshot {
         public synchronized void close() throws StorageException {
             if (!iterClosed) {
                 iterClosed = true;
+                openIterators.remove(this);
                 merged.close();
             }
         }
     }
 
-    private static final class EmptyClosableIterator implements ClosableIterator<Entry> {
+    private static final class SnapshotEmptyIterator implements ManagedIterator {
+        private final Set<ManagedIterator> openIterators;
+        private boolean iterClosed;
+        private volatile boolean databaseClosed;
+
+        private SnapshotEmptyIterator(Set<ManagedIterator> openIterators) {
+            this.openIterators = openIterators;
+        }
+
         @Override
-        public boolean hasNext() {
+        public synchronized void markDatabaseClosed() {
+            if (!iterClosed) {
+                databaseClosed = true;
+            }
+        }
+
+        @Override
+        public synchronized boolean hasNext() throws StorageException {
+            if (databaseClosed) {
+                throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+            }
             return false;
         }
 
         @Override
-        public Entry next() {
+        public synchronized Entry next() throws StorageException {
+            if (databaseClosed) {
+                throw new StorageException(ErrorCode.CLOSED, "Database is closed");
+            }
             throw new NoSuchElementException("Iterator is empty");
         }
 
         @Override
-        public void close() {}
+        public synchronized void close() {
+            if (!iterClosed) {
+                iterClosed = true;
+                openIterators.remove(this);
+            }
+        }
     }
 }

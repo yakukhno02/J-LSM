@@ -5,6 +5,7 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -43,34 +44,102 @@ public final class DefaultMemTable implements MemTable {
     }
 
     @Override
-    public synchronized long insert(ByteKey key, InternalRecord record) {
+    public long insert(ByteKey key, InternalRecord record) {
+        return insert(key, record, Long.MAX_VALUE);
+    }
+
+    @Override
+    public synchronized long insert(ByteKey key, InternalRecord record, long maxOpenSnapshotSequence) {
         Objects.requireNonNull(key, "key cannot be null");
         Objects.requireNonNull(record, "record cannot be null");
 
         if (record instanceof InternalRecord.RangeDelete rd) {
             rangeTombstones.add(rd);
-            long deltaBytes = calculateRecordBytes(key, record);
-            byteSize.addAndGet(deltaBytes);
-            return deltaBytes;
+            return account(calculateRecordBytes(key, record));
         }
 
         long recordBytes = calculateRecordBytes(key, record);
-        // Record previous version in historyMap before map.put swaps it so concurrent snapshot
-        // readers scanning map -> historyMap never miss an overwritten entry.
+        // Record previous version in historyMap before map.put swaps it when needed by open snapshots
+        // so concurrent readers scanning map -> historyMap never miss a retained version.
         InternalRecord existing = map.get(key);
-        if (existing != null) {
-            historyMap.put(new InternalKey(key, existing.sequence()), existing);
+        long historyDelta = 0L;
+        if (existing != null && existing.sequence() <= maxOpenSnapshotSequence) {
+            InternalRecord prevHist = historyMap.put(new InternalKey(key, existing.sequence()), existing);
+            historyDelta = calculateRecordBytes(key, existing)
+                    - (prevHist != null ? calculateRecordBytes(key, prevHist) : 0L);
         }
         InternalRecord oldRecord = map.put(key, record);
 
-        long deltaBytes;
-        if (oldRecord != null) {
-            long oldBytes = calculateRecordBytes(key, oldRecord);
-            deltaBytes = recordBytes - oldBytes;
-        } else {
-            deltaBytes = recordBytes;
+        long liveDelta = (oldRecord != null)
+                ? recordBytes - calculateRecordBytes(key, oldRecord)
+                : recordBytes;
+        return account(liveDelta + historyDelta);
+    }
+
+    @Override
+    public synchronized long pruneHistory(long[] sortedOpenSnapshotSeqs) {
+        if (historyMap.isEmpty()) {
+            return 0L;
         }
-        byteSize.addAndGet(deltaBytes);
+        long freedBytes = 0L;
+        if (sortedOpenSnapshotSeqs == null || sortedOpenSnapshotSeqs.length == 0) {
+            for (Map.Entry<InternalKey, InternalRecord> entry : historyMap.entrySet()) {
+                freedBytes += calculateRecordBytes(entry.getKey().key(), entry.getValue());
+            }
+            historyMap.clear();
+            account(-freedBytes);
+            return freedBytes;
+        }
+
+        ByteKey currentKey = null;
+        long newerSeq = Long.MAX_VALUE;
+        Iterator<Map.Entry<InternalKey, InternalRecord>> it = historyMap.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<InternalKey, InternalRecord> entry = it.next();
+            ByteKey entryKey = entry.getKey().key();
+            long entrySeq = entry.getKey().sequence();
+            if (!entryKey.equals(currentKey)) {
+                currentKey = entryKey;
+                InternalRecord live = map.get(entryKey);
+                newerSeq = (live != null) ? live.sequence() : Long.MAX_VALUE;
+            }
+            if (!hasSnapshotInRange(sortedOpenSnapshotSeqs, entrySeq, newerSeq)) {
+                freedBytes += calculateRecordBytes(entryKey, entry.getValue());
+                it.remove();
+            }
+            newerSeq = entrySeq;
+        }
+        account(-freedBytes);
+        return freedBytes;
+    }
+
+    @Override
+    public synchronized long recomputeByteSize() {
+        long total = 0L;
+        for (Map.Entry<ByteKey, InternalRecord> entry : map.entrySet()) {
+            total += calculateRecordBytes(entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<InternalKey, InternalRecord> entry : historyMap.entrySet()) {
+            total += calculateRecordBytes(entry.getKey().key(), entry.getValue());
+        }
+        for (InternalRecord.RangeDelete rd : rangeTombstones) {
+            total += calculateRecordBytes(rd.key(), rd);
+        }
+        return total;
+    }
+
+    private static boolean hasSnapshotInRange(long[] sortedSeqs, long minInclusive, long maxExclusive) {
+        int idx = Arrays.binarySearch(sortedSeqs, minInclusive);
+        if (idx < 0) {
+            idx = -(idx + 1);
+        }
+        return idx < sortedSeqs.length && sortedSeqs[idx] < maxExclusive;
+    }
+
+    private long account(long deltaBytes) {
+        if (deltaBytes != 0L) {
+            byteSize.addAndGet(deltaBytes);
+        }
         return deltaBytes;
     }
 
@@ -180,7 +249,7 @@ public final class DefaultMemTable implements MemTable {
     }
 
     @Override
-    public void clear() {
+    public synchronized void clear() {
         map.clear();
         historyMap.clear();
         rangeTombstones.clear();
