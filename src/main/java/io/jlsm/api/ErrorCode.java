@@ -7,6 +7,7 @@ public enum ErrorCode {
     UNSUPPORTED_STORAGE,
     LOCKED,
     CLOSED,
+    POISONED,
     FAILED,
     INTERRUPTED,
     LIMIT_EXCEEDED,

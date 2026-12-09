@@ -1,6 +1,7 @@
 package io.jlsm.sst;
 
 import io.jlsm.internal.model.RecordKind;
+import io.jlsm.internal.model.RecordLimits;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -25,7 +26,7 @@ public final class DataBlockEncoder {
     public static final int BLOCK_SIZE = 4096;
     public static final int BLOCK_HEADER_SIZE = 8; // recordCount (4B) + usedBytes (4B)
     public static final int BLOCK_DATA_PAYLOAD_LIMIT = 4092; // 4096 - 4B CRC32
-    public static final int MAX_KEY_VALUE_TOTAL_BYTES = 4063;
+    public static final int MAX_KEY_VALUE_TOTAL_BYTES = RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES;
 
     public static final byte FLAG_PUT = 0x00;
     public static final byte FLAG_DELETE = 0x01;
@@ -74,10 +75,7 @@ public final class DataBlockEncoder {
         int keyLen = key.length;
         int valLen = resolveValueLength(kind, value);
 
-        if ((long) keyLen + valLen > MAX_KEY_VALUE_TOTAL_BYTES) {
-            throw new IllegalArgumentException("Combined key and value length (" + (keyLen + valLen)
-                    + ") exceeds maximum allowed limit of " + MAX_KEY_VALUE_TOTAL_BYTES + " bytes");
-        }
+        RecordLimits.validateKeyValueLength(keyLen, valLen);
 
         if (!canFit(keyLen, valLen)) {
             throw new IllegalStateException("Record does not fit into the current data block");
