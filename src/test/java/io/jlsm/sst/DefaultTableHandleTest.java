@@ -5,6 +5,7 @@ import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
@@ -75,6 +76,7 @@ class DefaultTableHandleTest {
             @Override public boolean isClosed() { return false; }
             @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
             @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new ListCursor(List.of()); }
+            @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
             @Override public void close() {}
         };
         assertThat(minimal.fileSize()).isZero();
