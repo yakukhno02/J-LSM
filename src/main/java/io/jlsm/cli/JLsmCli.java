@@ -1,6 +1,7 @@
 package io.jlsm.cli;
 
 import io.jlsm.api.ClosableIterator;
+import io.jlsm.api.CompactionStrategy;
 import io.jlsm.api.DatabaseOptions;
 import io.jlsm.api.DurabilityMode;
 import io.jlsm.api.Entry;
@@ -24,7 +25,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -54,6 +54,7 @@ public final class JLsmCli {
         long memtableBytes = 4L * 1024 * 1024;
         DurabilityMode durabilityMode = DurabilityMode.SYNC;
         int compactionTrigger = 4;
+        CompactionStrategy compactionStrategy = CompactionStrategy.SIZE_TIERED;
         List<String> subcommand = new ArrayList<>();
 
         for (int i = 0; i < args.length; i++) {
@@ -66,6 +67,8 @@ public final class JLsmCli {
                 durabilityMode = DurabilityMode.valueOf(args[++i].toUpperCase(Locale.ROOT));
             } else if ("--compaction-trigger".equals(arg) && i + 1 < args.length) {
                 compactionTrigger = Integer.parseInt(args[++i]);
+            } else if ("--compaction-strategy".equals(arg) && i + 1 < args.length) {
+                compactionStrategy = CompactionStrategy.valueOf(args[++i].toUpperCase(Locale.ROOT));
             } else if ("--help".equals(arg) || "-h".equals(arg)) {
                 printBanner(out);
                 printHelp(out);
@@ -82,7 +85,8 @@ public final class JLsmCli {
                 .withMemtableBytes(memtableBytes)
                 .withDurabilityMode(durabilityMode)
                 .withMaxLiveTables(Math.max(16, compactionTrigger * 2))
-                .withCompactionTrigger(compactionTrigger);
+                .withCompactionTrigger(compactionTrigger)
+                .withCompactionStrategy(compactionStrategy);
 
         try {
             Files.createDirectories(directory);
@@ -138,8 +142,8 @@ public final class JLsmCli {
     ) throws Exception {
         printBanner(out);
         out.printf(Locale.US, "  Directory : %s%n", directory.toAbsolutePath());
-        out.printf(Locale.US, "  Options   : durability=%s, memtable=%d KB, compactionTrigger=%d%n",
-                options.durabilityMode(), options.memtableBytes() / 1024, options.compactionTrigger());
+        out.printf(Locale.US, "  Options   : durability=%s, memtable=%d KB, compactionTrigger=%d, strategy=%s%n",
+                options.durabilityMode(), options.memtableBytes() / 1024, options.compactionTrigger(), options.compactionStrategy());
         out.println("  Type 'help' for available commands, 'demo' for M7 showcase, or 'exit' to quit.");
         out.println("================================================================================");
 
@@ -561,10 +565,11 @@ public final class JLsmCli {
         out.println("  exit (or quit)                 Close database cleanly and exit");
         out.println();
         out.println("Global CLI Options:");
-        out.println("  --dir <path>                   Database directory (default: ./jlsm-data)");
-        out.println("  --memtable-kb <kb>             MemTable flush threshold in KB (default: 4096)");
-        out.println("  --durability <SYNC|BUFFERED>   WAL durability mode (default: SYNC)");
-        out.println("  --compaction-trigger <count>   SSTable count triggering compaction (default: 4)");
+        out.println("  --dir <path>                        Database directory (default: ./jlsm-data)");
+        out.println("  --memtable-kb <kb>                  MemTable flush threshold in KB (default: 4096)");
+        out.println("  --durability <SYNC|BUFFERED>        WAL durability mode (default: SYNC)");
+        out.println("  --compaction-trigger <count>        SSTable count triggering compaction (default: 4)");
+        out.println("  --compaction-strategy <SIZE_TIERED|LEVELED>  Compaction planner strategy (default: SIZE_TIERED)");
     }
 
     static List<String> tokenize(String line) {

@@ -32,6 +32,8 @@ public final class DefaultWalReader implements WalReader {
     private static final byte TYPE_BATCH = DefaultWalWriter.TYPE_BATCH;
     private static final byte TYPE_RANGE_DELETE = DefaultWalWriter.TYPE_RANGE_DELETE;
 
+    public record WalInspection(long recordCount, int tornFrames) {}
+
     private final ChannelIO channel;
     private final Path path;
     private final long fileId;
@@ -104,6 +106,40 @@ public final class DefaultWalReader implements WalReader {
     public RecordCursor openCursor() throws StorageException {
         ensureOpen();
         return new WalRecordCursor(channel, path);
+    }
+
+    public synchronized WalInspection inspectReadOnly() throws StorageException {
+        ensureOpen();
+        long currentOffset = HEADER_SIZE;
+        long recordCount = 0L;
+        int tornFrames = 0;
+
+        try {
+            long fileSize = channel.size();
+            while (currentOffset < fileSize) {
+                ParsedFrame frame;
+                try {
+                    frame = readAndValidateFrame(channel, path, currentOffset, fileSize);
+                } catch (CorruptedLogException e) {
+                    if (currentOffset + FRAME_HEADER_LEN >= fileSize) {
+                        tornFrames++;
+                        break;
+                    }
+                    throw e;
+                }
+
+                if (frame == null) {
+                    tornFrames++;
+                    break;
+                }
+
+                recordCount += frame.records().size();
+                currentOffset += frame.totalFrameLen();
+            }
+            return new WalInspection(recordCount, tornFrames);
+        } catch (IOException e) {
+            throw new StorageException(ErrorCode.IO, "I/O error during WAL inspection on " + path, e);
+        }
     }
 
     public synchronized long recoverAndTruncateTail() throws StorageException {
@@ -193,7 +229,6 @@ public final class DefaultWalReader implements WalReader {
         payloadBuf.position(8 + 1 + 4 + 4);
         return payloadBuf;
     }
-
 
     private static ParsedFrame readAndValidateFrame(ChannelIO channel, Path path, long offset, long fileSize)
             throws IOException, StorageException {

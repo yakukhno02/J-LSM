@@ -650,10 +650,10 @@ public interface CompactionPlanner {
   epoch:long (8B) | nextFileId:long (8B) | highSequence:long (8B)  
   walCount:int (4B) | tableCount:int (4B)  
   walCount * [walId:long (8B) | isSealed:byte (1B)]  
-  tableCount * [tableId:long (8B) | minSeq:long (8B) | maxSeq:long (8B) | recordCount:long (8B) | fileSize:long (8B)]
+  tableCount * [tableId:long (8B) | minSeq:long (8B) | maxSeq:long (8B) | recordCount:long (8B) | fileSize:long (8B) | level:int (4B)]
   ```
 
-> **Примітка M10 (для Dev 1 та Dev 2):** у поточному PR 1 бінарний запис таблиці в `DefaultManifestStore` ще використовує 40 байтів (5 × `long`), а `TableMeta` при читанні встановлює `level = 0`. У гілці Dev 1 (етап M10) формат запису таблиці в `MANIFEST` буде розширено до 44 байтів (`... | fileSize(8B) | level(4B)`) із оновленням golden-фікстури, щоб рівні `LeveledCompactionPlanner` зберігалися після рестарту.
+> **Примітка M10:** формат запису таблиці в `MANIFEST` розширено до 44 байтів (`... | fileSize(8B) | level(4B)`) із оновленням golden-фікстури `manifest-minimal.bin`, щоб рівні `LeveledCompactionPlanner` зберігалися після рестарту.
 
 ## 5. Покрокові алгоритми операцій (Execution Workflows)
 

@@ -68,7 +68,7 @@ class FaultInjectionMatrixTest {
             }
         } catch (StorageException e) {
             // Expected I/O or corruption failure triggered by fault injector
-            assertThat(e.code()).isIn(ErrorCode.IO, ErrorCode.CORRUPTION, ErrorCode.LOCKED);
+            assertThat(e.code()).isIn(ErrorCode.IO, ErrorCode.CORRUPTION, ErrorCode.LOCKED, ErrorCode.POISONED);
         }
 
         // After fault reset, recovery must cleanly recover or identify clean state

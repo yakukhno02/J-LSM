@@ -218,6 +218,11 @@ public final class DefaultWalWriter implements WalWriter {
     }
 
     @Override
+    public synchronized long bytesWritten() {
+        return writeOffset;
+    }
+
+    @Override
     public synchronized void sync() throws StorageException {
         ensureOpen();
         try {

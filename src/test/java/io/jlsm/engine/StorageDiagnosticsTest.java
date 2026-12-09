@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,6 +85,41 @@ class StorageDiagnosticsTest {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         StorageDiagnostics.printReport(report, new PrintStream(baos));
         assertThat(baos.toString(StandardCharsets.UTF_8)).contains("J-LSM STORAGE DIAGNOSTICS REPORT");
+    }
+
+    @Test
+    @DisplayName("Bug #11: inspect opens MANIFEST and WAL read-only without mutating torn tails")
+    void testInspectIsStrictlyReadOnlyOnTornManifestAndWal(@TempDir Path tempDir) throws Exception {
+        try (KVDatabase db = KVDatabase.open(tempDir, DatabaseOptions.defaults())) {
+            db.put(bytes("k1"), bytes("v1"));
+            db.put(bytes("k2"), bytes("v2"));
+        }
+
+        Path manifestPath = tempDir.resolve(RecoveryManager.MANIFEST_FILE_NAME);
+        byte[] manifestBefore = Files.readAllBytes(manifestPath);
+        byte[] manifestWithTornTail = Arrays.copyOf(manifestBefore, manifestBefore.length + 11);
+        manifestWithTornTail[manifestBefore.length] = 1;
+        Files.write(manifestPath, manifestWithTornTail);
+
+        Path activeWal = null;
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(tempDir, "*.wal")) {
+            for (Path p : ds) {
+                activeWal = p;
+                break;
+            }
+        }
+        assertThat(activeWal).isNotNull();
+        byte[] walBefore = Files.readAllBytes(activeWal);
+        byte[] walWithTornTail = Arrays.copyOf(walBefore, walBefore.length + 7);
+        walWithTornTail[walBefore.length] = 42;
+        Files.write(activeWal, walWithTornTail);
+
+        IntegrityReport report = StorageDiagnostics.inspect(tempDir);
+        assertThat(report.isHealthy()).isTrue();
+        assertThat(report.tornFramesDetected()).isEqualTo(2);
+        // Physical files MUST NOT be truncated or altered by inspect()
+        assertThat(Files.readAllBytes(manifestPath)).isEqualTo(manifestWithTornTail);
+        assertThat(Files.readAllBytes(activeWal)).isEqualTo(walWithTornTail);
     }
 
     @Test
@@ -246,10 +282,10 @@ class StorageDiagnosticsTest {
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.IO));
 
-        // 4. StorageIO failure when opening MANIFEST
+        // 4. StorageIO failure when opening MANIFEST read-only
         StorageIO failingOpenIO = new DelegatingStorageIO(realIO) {
             @Override
-            public ChannelIO openReadWrite(Path file) throws IOException {
+            public ChannelIO openRead(Path file) throws IOException {
                 throw new IOException("simulated open manifest failure");
             }
         };

@@ -83,7 +83,7 @@ class DefaultStorageEngineTest {
             byte[] oversizedValue = new byte[DefaultWalWriter.MAX_KEY_VALUE_TOTAL_BYTES - 100 + 1];
             assertThatThrownBy(() -> db.put(maxKey, oversizedValue))
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("exceeds max limit");
+                    .hasMessageContaining("4063");
         }
     }
 
@@ -665,8 +665,12 @@ class DefaultStorageEngineTest {
             var openScan = db.scan(null, null);
             assertThat(db.metrics().activeScansCount()).isEqualTo(1);
             db.close();
-            assertThat(openScan.hasNext()).isFalse();
-            assertThatThrownBy(openScan::next).isInstanceOf(java.util.NoSuchElementException.class);
+            assertThatThrownBy(openScan::hasNext)
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
+            assertThatThrownBy(openScan::next)
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
             openScan.close();
         }
     }
@@ -1010,19 +1014,44 @@ class DefaultStorageEngineTest {
             poisonedEngine.put(bytes("p2_" + i), bytes("v_" + "x".repeat(40)));
         }
         poisonedEngine.rotateMemTable();
-        // Flush triggers background compaction deterministically; fail on compaction's SSTable build I/O
+        // Flush triggers background compaction deterministically; fail on compaction's MANIFEST commit syncDirectory
         long callsBeforeFlush = faultStorage.ioCallCount();
-        faultStorage.failOnNthIoCall(callsBeforeFlush + 8L); // Flush uses <=6 StorageIO calls; +8 hits compaction createNew/atomicMove
+        faultStorage.failOnNthIoCall(callsBeforeFlush + 13L);
         poisonedEngine.flushImmutableMemTable();
         poisonedEngine.awaitBackgroundTasks();
         faultStorage.reset();
 
         assertThatThrownBy(() -> poisonedEngine.get(bytes("p1_0")))
                 .isInstanceOf(StorageException.class)
-                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CORRUPTION));
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> poisonedEngine.put(bytes("p3"), bytes("v")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> poisonedEngine.delete(bytes("p1_0")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> poisonedEngine.deleteRange(bytes("a"), bytes("z")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        try (io.jlsm.api.WriteBatch batch = io.jlsm.api.WriteBatch.create()) {
+            batch.put(bytes("b"), bytes("v"));
+            assertThatThrownBy(() -> poisonedEngine.write(batch))
+                    .isInstanceOf(StorageException.class)
+                    .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        }
+        assertThatThrownBy(() -> poisonedEngine.scan(null, null))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(poisonedEngine::snapshot)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(poisonedEngine::sync)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
 
         assertThatThrownBy(poisonedEngine::close)
                 .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED))
                 .hasMessageContaining("Database closed with previous failure");
     }
 

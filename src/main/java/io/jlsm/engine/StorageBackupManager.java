@@ -76,9 +76,8 @@ public final class StorageBackupManager {
         }
 
         ManifestSnapshot snapshot;
-        try (ChannelIO channel = storageIO.openRead(manifestPath);
-             DefaultManifestStore store = DefaultManifestStore.open(channel, manifestPath, ManifestSnapshot.empty())) {
-            snapshot = store.currentSnapshot();
+        try (ChannelIO channel = storageIO.openRead(manifestPath)) {
+            snapshot = DefaultManifestStore.inspectReadOnly(channel, manifestPath).snapshot();
         } catch (Exception e) {
             throw new StorageException(ErrorCode.IO, "Failed reading manifest during backup creation", e);
         }
@@ -87,7 +86,7 @@ public final class StorageBackupManager {
         filesToBackup.add(manifestPath);
 
         for (TableMeta table : snapshot.tables()) {
-            Path sstPath = sourceDir.resolve(String.format("%06d.sst", table.tableId()));
+            Path sstPath = sourceDir.resolve(RecoveryManager.sstFileName(table.tableId()));
             if (Files.exists(sstPath)) {
                 filesToBackup.add(sstPath);
             } else {
@@ -227,7 +226,9 @@ public final class StorageBackupManager {
                     if (Files.exists(metaPath)) {
                         try {
                             result.add(readMetadata(metaPath));
-                        } catch (Exception ignored) {}
+                        } catch (StorageException skipCorruptBackup) {
+                            // Unreadable backup directory is omitted from listing rather than aborting scan
+                        }
                     }
                 }
             }
@@ -254,7 +255,6 @@ public final class StorageBackupManager {
             throw new StorageException(ErrorCode.IO, "Failed deleting backup directory: " + backupDir, e);
         }
     }
-
 
     private static long calculateCrc32(Path path) throws IOException {
         CRC32 crc = new CRC32();

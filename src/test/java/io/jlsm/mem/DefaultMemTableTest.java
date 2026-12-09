@@ -60,7 +60,10 @@ class DefaultMemTableTest {
             assertThat(c.advance()).isFalse();
         }
         assertThat(minimal.deleteRange(key("a"), key("z"), 3L)).isEqualTo(1L);
-        assertThat(inserted).hasSize(1);
+        assertThat(minimal.insert(key("x"), putRecord("x", "v", 4L), 0L)).isEqualTo(1L);
+        assertThat(minimal.pruneHistory(new long[0])).isZero();
+        assertThat(minimal.recomputeByteSize()).isZero();
+        assertThat(inserted).hasSize(2);
         assertThat(minimal.rangeTombstones()).isEmpty();
 
         DefaultMemTable mt = new DefaultMemTable();
@@ -120,35 +123,58 @@ class DefaultMemTableTest {
     }
 
     @Test
-    @DisplayName("Byte size tracks inserts, updates and deletions accurately")
+    @DisplayName("Byte size tracks live entries, retained snapshot history, history pruning, and non-retained overwrites accurately")
     void testByteSizeTracking() {
         DefaultMemTable memTable = new DefaultMemTable();
         ByteKey k = key("key1"); // length = 4
-        byte[] v1 = bytes("value1"); // length = 6
+        byte[] v1 = bytes("value1"); // length = 6 -> 32 + 4 + 6 = 42
         InternalRecord rec1 = InternalRecord.of(k, v1, RecordKind.PUT, 1L);
 
-        // overhead(32) + key(4) + val(6) = 42
         long delta1 = memTable.insert(k, rec1);
         assertThat(delta1).isEqualTo(42L);
         assertThat(memTable.byteSize()).isEqualTo(42L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(42L);
 
-        // Update with longer value: overhead(32) + key(4) + val(11) = 47
+        // Default 2-arg insert retains rec1 in historyMap while installing rec2 (32 + 4 + 11 = 47)
         byte[] v2 = bytes("valueLonger"); // length = 11
         InternalRecord rec2 = InternalRecord.of(k, v2, RecordKind.PUT, 2L);
         long delta2 = memTable.insert(k, rec2);
-        assertThat(delta2).isEqualTo(5L);
-        assertThat(memTable.byteSize()).isEqualTo(32L + 4L + 11L);
+        assertThat(delta2).isEqualTo(47L);
+        assertThat(memTable.byteSize()).isEqualTo(42L + 47L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(memTable.byteSize());
 
-        // Update with tombstone (null value): overhead(32) + key(4) + val(0) = 36
+        // Overwrite with tombstone (32 + 4 + 0 = 36) retains rec2 (47) in historyMap
         InternalRecord tombstone = deleteRecord("key1", 3L);
         long delta3 = memTable.insert(k, tombstone);
-        assertThat(delta3).isEqualTo(-11L);
+        assertThat(delta3).isEqualTo(36L);
+        assertThat(memTable.byteSize()).isEqualTo(42L + 47L + 36L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(memTable.byteSize());
+
+        // Pruning while snapshot at seq 2 is open discards rec1 (42) and keeps rec2 (47)
+        long freedForSnap2 = memTable.pruneHistory(new long[]{2L});
+        assertThat(freedForSnap2).isEqualTo(42L);
+        assertThat(memTable.byteSize()).isEqualTo(47L + 36L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(memTable.byteSize());
+        assertThat(memTable.get(k, 2L)).contains(rec2);
+
+        // Pruning with no open snapshots discards remaining history (47) leaving only live tombstone (36)
+        long freedAll = memTable.pruneHistory(new long[0]);
+        assertThat(freedAll).isEqualTo(47L);
         assertThat(memTable.byteSize()).isEqualTo(36L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(36L);
+
+        // Non-retained overwrite (maxOpenSnapshotSequence = Long.MIN_VALUE) replaces live size without growing history
+        byte[] v4 = bytes("finalValue"); // length = 10 -> 32 + 4 + 10 = 46
+        long delta4 = memTable.insert(k, InternalRecord.of(k, v4, RecordKind.PUT, 4L), Long.MIN_VALUE);
+        assertThat(delta4).isEqualTo(10L);
+        assertThat(memTable.byteSize()).isEqualTo(46L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(46L);
 
         // Clear resets everything
         memTable.clear();
         assertThat(memTable.isEmpty()).isTrue();
         assertThat(memTable.byteSize()).isZero();
+        assertThat(memTable.recomputeByteSize()).isZero();
     }
 
     @Test
@@ -279,6 +305,7 @@ class DefaultMemTableTest {
         executor.shutdown();
 
         assertThat(memTable.byteSize()).isGreaterThan(0L);
+        assertThat(memTable.byteSize()).isEqualTo(memTable.recomputeByteSize());
 
         int count = 0;
         try (RecordCursor cursor = memTable.scan(null, null)) {

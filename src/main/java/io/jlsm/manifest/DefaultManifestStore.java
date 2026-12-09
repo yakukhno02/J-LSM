@@ -22,6 +22,10 @@ public final class DefaultManifestStore implements ManifestStore {
     public static final int FORMAT_VERSION = 1;
 
     private static final int MIN_PAYLOAD_LEN = 32; // 8B + 8B + 8B + 4B + 4B
+    private static final int WAL_ENTRY_BYTES = 9; // 8B walId + 1B isSealed
+    private static final int TABLE_ENTRY_BYTES = 44; // 8B*5 + 4B level
+
+    public record InspectionResult(ManifestSnapshot snapshot, int tornFrames) {}
 
     private final ChannelIO channel;
     private final Path path;
@@ -51,69 +55,9 @@ public final class DefaultManifestStore implements ManifestStore {
                 return store;
             }
 
-            if (size < HEADER_SIZE) {
-                throw new CorruptedLogException(path, 0L, "File size (" + size + ") is smaller than MANIFEST header (16 bytes)");
-            }
-
-            validateHeader(channel, path);
-
-            long currentOffset = HEADER_SIZE;
-            long lastValidOffset = HEADER_SIZE;
-            ManifestSnapshot lastValidSnapshot = null;
-
-            ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
-
-            while (currentOffset < size) {
-                long remaining = size - currentOffset;
-                if (remaining < 8) { // 4B length + at least 4B CRC
-                    truncateTail(channel, lastValidOffset);
-                    break;
-                }
-
-                lenBuf.clear();
-                ChannelIOUtils.readFully(channel, lenBuf, currentOffset);
-                lenBuf.flip();
-                int payloadLength = lenBuf.getInt();
-
-                if (payloadLength < MIN_PAYLOAD_LEN) {
-                    if (currentOffset + 4 >= size || isAtEof(currentOffset, payloadLength, size)) {
-                        truncateTail(channel, lastValidOffset);
-                        break;
-                    }
-                    throw new CorruptedLogException(path, currentOffset, "Invalid payload length: " + payloadLength);
-                }
-
-                int totalFrameLen = 4 + payloadLength + 4;
-                if (remaining < totalFrameLen) {
-                    truncateTail(channel, lastValidOffset);
-                    break;
-                }
-
-                ByteBuffer frameBuf = ByteBuffer.allocate(totalFrameLen).order(ByteOrder.BIG_ENDIAN);
-                ChannelIOUtils.readFully(channel, frameBuf, currentOffset);
-
-                int storedCrc = frameBuf.getInt(totalFrameLen - 4);
-
-                CRC32 crc32 = new CRC32();
-                crc32.update(frameBuf.array(), 0, totalFrameLen - 4);
-                int calculatedCrc = (int) crc32.getValue();
-
-                if (storedCrc != calculatedCrc) {
-                    if (currentOffset + totalFrameLen == size) {
-                        truncateTail(channel, lastValidOffset);
-                        break;
-                    }
-                    throw new CorruptedLogException(path, currentOffset,
-                            String.format("Manifest frame CRC mismatch: stored 0x%08X, calculated 0x%08X", storedCrc, calculatedCrc));
-                }
-
-                frameBuf.position(4); // skip payloadLength
-                frameBuf.limit(4 + payloadLength);
-                lastValidSnapshot = parseSnapshotPayload(frameBuf, payloadLength, path, currentOffset);
-
-                currentOffset += totalFrameLen;
-                lastValidOffset = currentOffset;
-            }
+            ScanOutcome outcome = scanFrames(channel, path, size, true);
+            ManifestSnapshot lastValidSnapshot = outcome.lastValidSnapshot();
+            long lastValidOffset = outcome.lastValidOffset();
 
             if (lastValidSnapshot == null) {
                 DefaultManifestStore store = new DefaultManifestStore(channel, path, lastValidOffset, defaultSnapshot);
@@ -126,6 +70,105 @@ public final class DefaultManifestStore implements ManifestStore {
         } catch (IOException e) {
             throw new StorageException(ErrorCode.IO, "Failed to open MANIFEST from: " + path, e);
         }
+    }
+
+    public static InspectionResult inspectReadOnly(ChannelIO channel, Path path) throws StorageException {
+        Objects.requireNonNull(channel, "channel cannot be null");
+        Objects.requireNonNull(path, "path cannot be null");
+        try {
+            long size = channel.size();
+            ScanOutcome outcome = scanFrames(channel, path, size, false);
+            ManifestSnapshot snapshot = outcome.lastValidSnapshot() != null
+                    ? outcome.lastValidSnapshot()
+                    : ManifestSnapshot.empty();
+            return new InspectionResult(snapshot, outcome.tornFrames());
+        } catch (IOException e) {
+            throw new StorageException(ErrorCode.IO, "I/O error opening MANIFEST: " + e.getMessage(), e);
+        }
+    }
+
+    private record ScanOutcome(ManifestSnapshot lastValidSnapshot, long lastValidOffset, int tornFrames) {}
+
+    private static ScanOutcome scanFrames(ChannelIO channel, Path path, long size, boolean repairTail)
+            throws IOException, StorageException {
+        if (size < HEADER_SIZE) {
+            throw new CorruptedLogException(path, 0L, "File size (" + size + ") is smaller than MANIFEST header (16 bytes)");
+        }
+
+        validateHeader(channel, path);
+
+        long currentOffset = HEADER_SIZE;
+        long lastValidOffset = HEADER_SIZE;
+        ManifestSnapshot lastValidSnapshot = null;
+        int tornFrames = 0;
+
+        ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
+
+        while (currentOffset < size) {
+            long remaining = size - currentOffset;
+            if (remaining < 8) { // 4B length + at least 4B CRC
+                tornFrames++;
+                if (repairTail) {
+                    truncateTail(channel, lastValidOffset);
+                }
+                break;
+            }
+
+            lenBuf.clear();
+            ChannelIOUtils.readFully(channel, lenBuf, currentOffset);
+            lenBuf.flip();
+            int payloadLength = lenBuf.getInt();
+
+            if (payloadLength < MIN_PAYLOAD_LEN) {
+                if (currentOffset + 4 >= size || isAtEof(currentOffset, payloadLength, size)) {
+                    tornFrames++;
+                    if (repairTail) {
+                        truncateTail(channel, lastValidOffset);
+                    }
+                    break;
+                }
+                throw new CorruptedLogException(path, currentOffset, "Invalid payload length: " + payloadLength);
+            }
+
+            int totalFrameLen = 4 + payloadLength + 4;
+            if (remaining < totalFrameLen) {
+                tornFrames++;
+                if (repairTail) {
+                    truncateTail(channel, lastValidOffset);
+                }
+                break;
+            }
+
+            ByteBuffer frameBuf = ByteBuffer.allocate(totalFrameLen).order(ByteOrder.BIG_ENDIAN);
+            ChannelIOUtils.readFully(channel, frameBuf, currentOffset);
+
+            int storedCrc = frameBuf.getInt(totalFrameLen - 4);
+
+            CRC32 crc32 = new CRC32();
+            crc32.update(frameBuf.array(), 0, totalFrameLen - 4);
+            int calculatedCrc = (int) crc32.getValue();
+
+            if (storedCrc != calculatedCrc) {
+                if (currentOffset + totalFrameLen == size) {
+                    tornFrames++;
+                    if (repairTail) {
+                        truncateTail(channel, lastValidOffset);
+                    }
+                    break;
+                }
+                throw new CorruptedLogException(path, currentOffset,
+                        String.format("Manifest frame CRC mismatch: stored 0x%08X, calculated 0x%08X", storedCrc, calculatedCrc));
+            }
+
+            frameBuf.position(4); // skip payloadLength
+            frameBuf.limit(4 + payloadLength);
+            lastValidSnapshot = parseSnapshotPayload(frameBuf, payloadLength, path, currentOffset);
+
+            currentOffset += totalFrameLen;
+            lastValidOffset = currentOffset;
+        }
+
+        return new ScanOutcome(lastValidSnapshot, lastValidOffset, tornFrames);
     }
 
     @Override
@@ -220,7 +263,7 @@ public final class DefaultManifestStore implements ManifestStore {
     private static ByteBuffer encodeSnapshotFrame(ManifestSnapshot snapshot) {
         int walCount = snapshot.wals().size();
         int tableCount = snapshot.tables().size();
-        int payloadLength = MIN_PAYLOAD_LEN + (walCount * 9) + (tableCount * 40);
+        int payloadLength = MIN_PAYLOAD_LEN + (walCount * WAL_ENTRY_BYTES) + (tableCount * TABLE_ENTRY_BYTES);
         int totalFrameLen = 4 + payloadLength + 4;
 
         ByteBuffer buf = ByteBuffer.allocate(totalFrameLen).order(ByteOrder.BIG_ENDIAN);
@@ -242,6 +285,7 @@ public final class DefaultManifestStore implements ManifestStore {
             buf.putLong(table.maxSeq());
             buf.putLong(table.recordCount());
             buf.putLong(table.fileSize());
+            buf.putInt(table.level());
         }
 
         CRC32 crc32 = new CRC32();
@@ -264,7 +308,9 @@ public final class DefaultManifestStore implements ManifestStore {
             throw new CorruptedLogException(path, offset, "Negative walCount or tableCount in manifest payload");
         }
 
-        int expectedLength = MIN_PAYLOAD_LEN + (walCount * 9) + (tableCount * 40);
+        long expectedLength = MIN_PAYLOAD_LEN
+                + ((long) walCount * WAL_ENTRY_BYTES)
+                + ((long) tableCount * TABLE_ENTRY_BYTES);
         if (expectedLength != payloadLength) {
             throw new CorruptedLogException(path, offset,
                     String.format("Manifest payload size mismatch: declared %d, calculated %d", payloadLength, expectedLength));
@@ -284,10 +330,18 @@ public final class DefaultManifestStore implements ManifestStore {
             long maxSeq = buf.getLong();
             long recordCount = buf.getLong();
             long fileSize = buf.getLong();
-            tables.add(new TableMeta(tableId, minSeq, maxSeq, recordCount, fileSize));
+            int level = buf.getInt();
+            if (level < 0) {
+                throw new CorruptedLogException(path, offset, "Negative table level in manifest payload: " + level);
+            }
+            tables.add(new TableMeta(tableId, minSeq, maxSeq, recordCount, fileSize, level));
         }
 
-        return new ManifestSnapshot(epoch, nextFileId, highSequence, wals, tables);
+        try {
+            return new ManifestSnapshot(epoch, nextFileId, highSequence, wals, tables);
+        } catch (IllegalArgumentException e) {
+            throw new CorruptedLogException(path, offset, "Invalid WAL catalog in manifest payload: " + e.getMessage());
+        }
     }
 
     private static boolean isAtEof(long currentOffset, int payloadLength, long totalSize) {

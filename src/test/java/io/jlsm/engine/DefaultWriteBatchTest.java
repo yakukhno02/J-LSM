@@ -3,6 +3,7 @@ package io.jlsm.engine;
 import io.jlsm.api.WriteBatch;
 import io.jlsm.internal.model.BatchOperation;
 import io.jlsm.internal.model.RecordKind;
+import io.jlsm.internal.model.RecordLimits;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -48,7 +49,7 @@ class DefaultWriteBatchTest {
             List<BatchOperation> ops = batch.operations();
             assertThat(ops).hasSize(4);
 
-            assertThat(ops.get(0).kind()).isEqualTo(RecordKind.PUT);
+            assertThat(ops.getFirst().kind()).isEqualTo(RecordKind.PUT);
             assertThat(asString(ops.get(0).key())).isEqualTo("key1");
             assertThat(asString(ops.get(0).value())).isEqualTo("value1");
 
@@ -79,7 +80,7 @@ class DefaultWriteBatchTest {
             key[0] = 'X';
             val[0] = 'Y';
 
-            BatchOperation op = batch.operations().get(0);
+            BatchOperation op = batch.operations().getFirst();
             assertThat(asString(op.key())).isEqualTo("originalKey");
             assertThat(asString(op.value())).isEqualTo("originalValue");
 
@@ -95,26 +96,46 @@ class DefaultWriteBatchTest {
     void testEmptyValuePut() {
         try (DefaultWriteBatch batch = new DefaultWriteBatch()) {
             batch.put(bytes("k"), new byte[0]);
-            BatchOperation op = batch.operations().get(0);
+            BatchOperation op = batch.operations().getFirst();
             assertThat(op.value()).isNotNull().isEmpty();
         }
     }
 
     @Test
-    @DisplayName("Batch rejects null keys, empty keys, and null PUT values")
+    @DisplayName("Batch rejects null keys, empty keys, null values, inverted ranges, and oversized records with IllegalArgumentException")
     void testValidationConstraints() {
         try (WriteBatch batch = WriteBatch.create()) {
             assertThatThrownBy(() -> batch.put(null, bytes("v")))
-                    .isInstanceOf(NullPointerException.class);
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> batch.put(bytes("k"), null))
-                    .isInstanceOf(NullPointerException.class);
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> batch.put(new byte[0], bytes("v")))
                     .isInstanceOf(IllegalArgumentException.class);
 
             assertThatThrownBy(() -> batch.delete(null))
-                    .isInstanceOf(NullPointerException.class);
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> batch.delete(new byte[0]))
                     .isInstanceOf(IllegalArgumentException.class);
+
+            assertThatThrownBy(() -> batch.deleteRange(null, bytes("b")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.deleteRange(bytes("a"), null))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.deleteRange(new byte[0], bytes("b")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.deleteRange(bytes("a"), new byte[0]))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.deleteRange(bytes("z"), bytes("a")))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            byte[] oversizedKey = new byte[RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES + 1];
+            assertThatThrownBy(() -> batch.put(new byte[]{1}, new byte[RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES]))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.delete(oversizedKey))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> batch.deleteRange(new byte[]{1}, new byte[RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES]))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(batch.isEmpty()).isTrue();
         }
     }
 

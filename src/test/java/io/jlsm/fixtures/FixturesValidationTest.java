@@ -23,7 +23,7 @@ class FixturesValidationTest {
     private static final int EXPECTED_SST_INDEX_CRC32  = 0x50539E2F;
     private static final int EXPECTED_SST_FOOTER_CRC32 = 0xEEC0FA42;
     private static final int EXPECTED_MANIFEST_HEADER_CRC32 = 0xE61550AD;
-    private static final int EXPECTED_MANIFEST_FRAME_CRC32  = 0x7A3EB215;
+    private static final int EXPECTED_MANIFEST_FRAME_CRC32  = 0x760F12FB;
 
     @Test
     @DisplayName("Verify wal-minimal.bin layout, fields, and manually verified CRC32 values")
@@ -297,7 +297,7 @@ class FixturesValidationTest {
     }
 
     @Test
-    @DisplayName("Verify manifest-minimal.bin layout, fields, order (minSeq before maxSeq), and CRC32 values")
+    @DisplayName("Verify manifest-minimal.bin layout, fields, level (44B/table), and CRC32 values")
     void testManifestMinimalFixture() throws IOException {
         byte[] manifestBytes;
         try (InputStream in = getClass().getResourceAsStream("/fixtures/manifest-minimal.bin")) {
@@ -305,7 +305,7 @@ class FixturesValidationTest {
             manifestBytes = in.readAllBytes();
         }
 
-        assertThat(manifestBytes).hasSize(105);
+        assertThat(manifestBytes).hasSize(109);
         ByteBuffer buf = ByteBuffer.wrap(manifestBytes).order(ByteOrder.BIG_ENDIAN);
 
         // 1. Header (16 bytes)
@@ -324,7 +324,7 @@ class FixturesValidationTest {
 
         // 2. Snapshot frame
         int payloadLen = buf.getInt();
-        assertThat(payloadLen).isEqualTo(81);
+        assertThat(payloadLen).isEqualTo(85);
 
         long epoch = buf.getLong();
         assertThat(epoch).isEqualTo(1L);
@@ -353,10 +353,12 @@ class FixturesValidationTest {
         assertThat(recordCount).isEqualTo(10L);
         long fileSize = buf.getLong();
         assertThat(fileSize).isEqualTo(4096L);
+        int level = buf.getInt();
+        assertThat(level).isZero();
 
         int storedFrameCrc = buf.getInt();
         CRC32 frameCrc = new CRC32();
-        frameCrc.update(manifestBytes, 16, 4 + 81);
+        frameCrc.update(manifestBytes, 16, 4 + 85);
         assertThat(storedFrameCrc).isEqualTo(EXPECTED_MANIFEST_FRAME_CRC32);
         assertThat((int) frameCrc.getValue()).isEqualTo(EXPECTED_MANIFEST_FRAME_CRC32);
         assertThat(buf.hasRemaining()).isFalse();
