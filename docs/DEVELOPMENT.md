@@ -12,7 +12,7 @@
 1. **Ізоляція ролей:** Завжди уточнюйте або визначайте, для якої ролі генерується код:
    * **Dev 1 (RAM & Recovery):** реалізує пакети `mem`, `wal`, `manifest`, `engine`. Не модифікує внутрішню реалізацію SSTable та Compaction.
    * **Dev 2 (Disk I/O & Compaction):** реалізує пакети `internal.io`, `sst`, `merge`, `compaction`. Не змінює логіку WAL, MemTable та координатора Engine.
-2. **Незмінність спільних контрактів:** Інтерфейси в пакетах `io.jlsm.api` та `io.jlsm.internal.model` є замороженими. Заборонено додавати, видаляти чи змінювати сигнатури методів без прямої вказівки.
+2. **Незмінність спільних контрактів:** Інтерфейси в пакетах `io.jlsm.api` та `io.jlsm.internal.model` (включно з `RecordLimits`, `CompactionStrategy`, `StorageMetrics`) є замороженими. Заборонено додавати, видаляти чи змінювати сигнатури методів без узгодженого контрактного PR.
 3. **Правило володіння даними (Defensive Copying):**
    * Усі масиви `byte[]`, що надходять з публічного API або повертаються клієнту, **повинні копіюватися** (`Arrays.copyOf` або `clone()`).
    * Утиліта порівняння ключів — **виключно `Arrays.compareUnsigned()`**. Жодних перетворень у `String` чи стандартного `Comparable<byte[]>`.
@@ -76,7 +76,7 @@ flowchart TD
 | Модуль | Пакет | Відповідальний | Вхідні залежності | Що надає назовні |
 | :---- | :---- | :---- | :---- | :---- |
 | **I/O Abstraction** | `io.jlsm.internal.io` | **Dev 2** | `java.nio.channels` | Інтерфейси `StorageIO`, `ChannelIO`, `ChannelIOUtils`, `FaultInjectingStorage` |
-| **Shared Model** | `io.jlsm.internal.model` | **Спільно** | Немає | `ByteKey`, `InternalRecord`, `RecordKind`, `KeyRange`, `RangeTombstone` |
+| **Shared Model** | `io.jlsm.internal.model` | **Спільно** | Немає | `ByteKey`, `InternalRecord`, `RecordKind`, `KeyRange`, `RangeTombstone`, `RecordLimits` |
 | **MemTable** | `io.jlsm.mem` | **Dev 1** | `internal.model` | Сортована пам'ять `ConcurrentSkipListMap`, MVCC-курсори для scan, діапазонні надгробки |
 | **WriteBatch & Snapshots** | `io.jlsm.api`, `engine`, `mem` | **Dev 1** | `wal`, `mem`, `sst` | Атомарний пакетний запис (WriteBatch) та консистентні знімки (Snapshot, Scope Extension) |
 | **Range Deletes** | `io.jlsm.internal.model`, `mem`, `wal`, `sst`, `merge`, `engine` | **Спільно** | Усі модулі | Інтервальні томбстоуни `RangeTombstone`, бінарні кодеки WAL 0x04 та SSTable 0x02, затінення ключів (Scope Extension) |
@@ -104,7 +104,7 @@ public interface KVDatabase extends AutoCloseable {
         return io.jlsm.engine.DatabaseFactory.open(directory, options);  
     }  
     // Перевантаження у DatabaseFactory.open(directory, options, compactionPlanner)
-    // дозволяє обрати стратегію (напр. LeveledCompactionPlanner; за замовчуванням SizeTieredCompactionPlanner).
+    // дозволяє передати власний планувальник; стандартно використовується options.compactionStrategy().
 
     void put(byte[] key, byte[] value) throws StorageException;  
     byte[] get(byte[] key) throws StorageException;  
@@ -137,7 +137,7 @@ public interface KVDatabase extends AutoCloseable {
 ```java
 package io.jlsm.api;
 
-public interface WriteBatch extends AutoCloseable {
+public sealed interface WriteBatch extends AutoCloseable permits io.jlsm.engine.DefaultWriteBatch {
     static WriteBatch create() {
         return new io.jlsm.engine.DefaultWriteBatch();
     }
@@ -209,6 +209,8 @@ public final class Entry {
 ```java
 package io.jlsm.api;
 
+public enum CompactionStrategy { SIZE_TIERED, LEVELED }
+
 public record DatabaseOptions(  
         DurabilityMode durabilityMode,  
         long memtableBytes,  
@@ -216,8 +218,17 @@ public record DatabaseOptions(
         int maxOpenScans,  
         long maxSnapshotBytes,  
         long maxIndexBytes,  
-        int maxLiveTables  
+        int maxLiveTables,
+        CompactionStrategy compactionStrategy
 ) {  
+    public DatabaseOptions(
+            DurabilityMode durabilityMode, long memtableBytes, int compactionTrigger,
+            int maxOpenScans, long maxSnapshotBytes, long maxIndexBytes, int maxLiveTables
+    ) {
+        this(durabilityMode, memtableBytes, compactionTrigger, maxOpenScans,
+             maxSnapshotBytes, maxIndexBytes, maxLiveTables, CompactionStrategy.SIZE_TIERED);
+    }
+
     public static DatabaseOptions defaults() {  
         return new DatabaseOptions(  
                 DurabilityMode.SYNC,  
@@ -226,7 +237,8 @@ public record DatabaseOptions(
                 4,                // max concurrent scans  
                 8L * 1024 * 1024, // 8 MB RAM для snapshot scans  
                 32L * 1024 * 1024,// 32 MB для Sparse Index  
-                16                // max live SST files  
+                16,               // max live SST files (тригер в enforceStorageLimits)  
+                CompactionStrategy.SIZE_TIERED  
         );  
     }  
 }
@@ -239,10 +251,27 @@ public enum DurabilityMode { SYNC, BUFFERED }
 
 public enum ErrorCode {  
     IO, CORRUPTION, UNSUPPORTED_FORMAT, UNSUPPORTED_STORAGE,  
-    LOCKED, CLOSED, FAILED, INTERRUPTED,  
+    LOCKED, CLOSED, POISONED, FAILED, INTERRUPTED,  
     LIMIT_EXCEEDED, RESOURCE_LIMIT  
 }
+
+public record StorageMetrics(
+        long putsCount, long getsCount, long deletesCount, long scansCount,
+        long activeMemTableBytes, long immutableMemTableBytes,
+        long totalMemoryBytes, long maxMemoryBudgetBytes,
+        int liveTablesCount, long totalSSTableBytes, long totalWalBytes,
+        int activeScansCount, long flushCount, long compactionCount,
+        long backpressureWaitNanos, long highSequence,
+        long backgroundCleanupFailures // додатковий 16-аргументний конструктор передає 0L
+) { ... }
 ```
+
+> **Узгоджені правила публічного API (обов'язкові для всіх модулів):**
+> * **Порожні ключі:** усі ключі (`put`, `get`, `delete`, `WriteBatch`, `Snapshot`) та межі `deleteRange` або непорожні межі `scan` не можуть бути `null` чи `new byte[0]` (`IllegalArgumentException` через `RecordLimits`). `null` дозволено лише як необмежений край у `scan(fromKey, toKey)`.
+> * **Ліміт 4063 B:** сумарна довжина `key + value` або `fromKey + toKey` не перевищує `4063` байтів (`RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES`) і перевіряється до виділення `sequence`.
+> * **Ресурси та закриття БД:** `Snapshot` і `ClosableIterator` повинні закриватися; при перевищенні `maxOpenScans` або `maxSnapshotBytes` кидається `StorageException(ErrorCode.LIMIT_EXCEEDED)`. Після `KVDatabase.close()` відкриті ітератори (`db.scan` і `snapshot.scan`) у `hasNext()`/`next()` кидають `StorageException(ErrorCode.CLOSED)`; власний `iterator.close()` завершує обхід тихо (`hasNext() == false`).
+> * **`WriteBatch`:** не потокобезпечний, не очищується автоматично при `db.write(batch)` (повторний запис повторює операції до виклику `clear()`), кидає `IllegalStateException` після `close()`.
+> * **`ErrorCode.POISONED`:** рушій переходить у `POISONED` лише при збої flush/compaction після початку коміту `MANIFEST`; помилки прибирання після коміту фіксуються в `StorageMetrics.backgroundCleanupFailures`.
 
 ```java
 package io.jlsm.api;
@@ -374,6 +403,17 @@ public interface RecordCursor extends AutoCloseable {
 }
 ```
 
+```java
+package io.jlsm.internal.model;
+
+public final class RecordLimits {
+    public static final int MAX_KEY_VALUE_TOTAL_BYTES = 4063;
+    public static void validateNonEmptyKey(byte[] key, String paramName);
+    public static void validateKeyValueLength(int keyLen, int valLen);
+    public static void validateRangeBoundsLength(int fromLen, int toLen);
+}
+```
+
 ### 3.3 Контракти взаємодії між Dev 1 та Dev 2
 
 #### Контракт I/O диска (Dev 2 реалізує, Dev 1 і Dev 2 використовують)
@@ -443,13 +483,11 @@ import java.util.Optional;
 public interface DiskStorageReader {  
     // Точковий пошук по списку відкритих таблиць. Перемагає запис з максимальним sequence!  
     Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key) throws StorageException;  
-    default Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key, long maxSequence)
-            throws StorageException { return search(pinnedTables, key); }
+    Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key, long maxSequence) throws StorageException;
 
     // Діапазонний скан по диску з K-way злиттям і дедуплікацією версій (з фільтром maxSequence та RangeTombstone)  
     RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey) throws StorageException;  
-    default RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey, long maxSequence)
-            throws StorageException { return scanDisk(pinnedTables, fromKey, toKey); }
+    RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey, long maxSequence) throws StorageException;
 }
 ```
 
@@ -477,14 +515,19 @@ public interface Compactor {
             throws StorageException { ... }
 }
 
-// Стратегія планування compaction (DefaultStorageEngine за замовчуванням створює
-// SizeTieredCompactionPlanner; LeveledCompactionPlanner передається через DatabaseFactory.open(..., planner))
+// Стратегія планування compaction (обирається через DatabaseOptions.compactionStrategy():
+// SIZE_TIERED або LEVELED; власний планувальник можна передати у DatabaseFactory.open(..., planner))
 public interface CompactionPlanner {
     Optional<CompactionPlan> plan(List<TableHandle> liveTables);
     Optional<CompactionPlan> planFullCompaction(List<TableHandle> liveTables);
     default void recordCompaction(CompactionPlan plan, List<TableHandle> newTables) {}
 }
 ```
+
+> **Жорсткість контрактів (PR 1):**
+> * `MemTable.get(key, maxSequence)`, `MemTable.scan(from, to, maxSequence)`, `MemTable.rangeTombstones()`, `TableHandle.rangeTombstones()` і обидва `maxSequence`-методи `DiskStorageReader` є **абстрактними** (без небезпечних `default`-реалізацій); єдиний capability-default — `TableHandle.mightContain(key)`.
+> * `TableMeta` має поле `int level` (із 5-аргументним конструктором сумісності `level = 0`), а `CompactionPlan` має 4 поля `(selectedTables, targetFileSizeBytes, includesBaseGeneration, tierIndex)` із похідним методом `retainTombstones() { return !includesBaseGeneration; }`.
+> * `TableHandle.close()` знімає виключно власник-посилання (ідемпотентно), тоді як `pin()`/`unpin()` належать читачам (цільова реалізація у `DefaultTableHandle` — в PR Dev 2).
 
 ## 4. Специфікація бінарних форматів (Byte-level Specification)
 
@@ -609,6 +652,8 @@ public interface CompactionPlanner {
   walCount * [walId:long (8B) | isSealed:byte (1B)]  
   tableCount * [tableId:long (8B) | minSeq:long (8B) | maxSeq:long (8B) | recordCount:long (8B) | fileSize:long (8B)]
   ```
+
+> **Примітка M10 (для Dev 1 та Dev 2):** у поточному PR 1 бінарний запис таблиці в `DefaultManifestStore` ще використовує 40 байтів (5 × `long`), а `TableMeta` при читанні встановлює `level = 0`. У гілці Dev 1 (етап M10) формат запису таблиці в `MANIFEST` буде розширено до 44 байтів (`... | fileSize(8B) | level(4B)`) із оновленням golden-фікстури, щоб рівні `LeveledCompactionPlanner` зберігалися після рестарту.
 
 ## 5. Покрокові алгоритми операцій (Execution Workflows)
 
@@ -909,6 +954,47 @@ gantt
   * **Dev 2:** Фільтри Блума для SSTable (`BloomFilter`, хешування, інтеграція в точковий пошук, тест P-07) та розширений `Compactor` з розбиттям вихідного потоку на таблиці фіксованого розміру (SSTable Splitting / Leveled Compaction Planner).
   * **Спільно (Scope Extension #4):** Видалення діапазонів `Range Deletes / Range Tombstones` (інтерфейси `deleteRange` у `KVDatabase` та `WriteBatch`, бінарний кадр WAL 0x04, прапорець блоків SSTable 0x02, інтервальні томбстоуни `RangeTombstone` та затінення в `DefaultMergedIterator`, повна інтеграція зі Snapshot-ізоляцією, 8 наскрізних інтеграційних тестів `RangeDeleteTest`).
 * **Віха M9:** Фінальний прогін мутаційного тестування **Pitest (≥ 80%)**, лінійне покриття **≥ 90%**, аудит обсягу коду ядра (разом ≥ 6 000 LOC на команду) та захист проєкту.
+
+### Етап 7: Фінальний аудит і стабілізація (Віха M10 — план роботи Dev 1 та Dev 2)
+
+Після мерджу **PR 1 (`feat/shared-contracts-cleanup`)** обидва розробники працюють паралельно у власних гілках від нового `main`, не змінюючи заморожених контрактів у `io.jlsm.api` та `io.jlsm.internal.model` (підключення `CompactionStrategy` у рушії/CLI повертає `LeveledCompactionPlanner` (+354 LOC) до ядра, а разом із `WalList`/`WalLog` та `RangeTombstones` обсяг ядра перевищує поріг **≥ 6 000 LOC**):
+
+#### 1. Гілка Dev 1 (`fix/dev1-manifest-memtable-engine`) — пакети `mem`, `wal`, `manifest`, `engine`, `cli`
+
+1. **MANIFEST, Recovery та Diagnostics (баги #10, #11, #19, саботаж #08, Cluster A):**
+   * У `RecoveryManager.recover`: спершу відкривати read-write `DefaultManifestStore` (відновлює/обрізає torn tail і кидає `ErrorCode.CORRUPTION` при пошкодженому magic/кадрі), а `StorageDiagnostics.cleanupOrphanFiles` запускати **після** цього і лише коли `MANIFEST` існував до відкриття.
+   * У `StorageDiagnostics.inspect`: суворо read-only режим (`openRead` без `truncate`) та коректний підрахунок `tornFrames` для `MANIFEST` і `.wal`.
+   * Зберігати `TableMeta.level` (4B) у `DefaultManifestStore` + оновити `MANIFEST` golden-фікстуру та §4.4 цього документа.
+   * Прибрати 4 копії стану WAL (`Cluster A`): впровадити імутабельний `WalList` та єдиного власника операцій `WalLog`, оптимізувати ротацію/закриття порожніх `.wal` при частих `open`/`close` (баг #12) і перевірити порядок replay WAL при відновленні (саботаж #08).
+2. **MemTable, WAL і Snapshots (баги #8, #9, Cluster D):**
+   * У `DefaultMemTable`: єдиний метод `account(delta)` для live map + `historyMap` + `rangeTombstones`; відсікати перезаписані версії, які не видно жодному відкритому `Snapshot` (`minActiveSnapshotSequence`).
+   * Додати перевірку розміру активного WAL до тригера ротації MemTable, щоб багаторазовий перезапис одного ключа не роздував `.wal`.
+   * Реалізувати жорстке обмеження `maxSnapshotBytes` (`ErrorCode.LIMIT_EXCEEDED`) та облік пам'яті, закріпленої відкритими знімками.
+   * Уніфікувати валідацію порожніх ключів та ліміту 4063B через `RecordLimits` у `put`, `get`, `delete`, `scan`, `deleteRange`, `WriteBatch`, `Snapshot` до інкременту `sequence` (баг #9).
+3. **Життєвий цикл Engine та помилки (баги #20, #21, #22, Clusters B, C, E, саботажі #12, #16, #30, #34):**
+   * **Cluster B:** єдина функція читання `resolve(key, maxSequence)` для `DefaultStorageEngine.get` і `DefaultSnapshot.get` із fast-path перевіркою `maxTableSequence` під `stateLock` (і `pin` до розблокування — саботаж #16).
+   * **Cluster C / баг #22:** єдина точка `failMaintenance(operation, durableStateUnknown, cause)` — перехід у `ErrorCode.POISONED` лише при помилці після початку коміту `MANIFEST`; очищення retired `.wal` / obsolete `.sst` виконувати після `immutableMemTable = null` як best-effort із записом у `StorageMetrics.backgroundCleanupFailures`.
+   * **Баги #20, #21:** резервування бюджету та ротація наприкінці великого `write(batch)`; атомарна перевірка `maxOpenScans` + реєстрація курсора під `stateLock`; для обох видів ітераторів після `db.close()` кидати `StorageException(ErrorCode.CLOSED)`.
+   * Підключити вибір `DatabaseOptions.compactionStrategy()` (`SIZE_TIERED` / `LEVELED`) у `DefaultStorageEngine` та `JLsmCli` (щоб `LeveledCompactionPlanner` входив у core LOC), додати перевірку інваріанта `includesBaseGeneration` у `performCompaction`, прибрати заглушені `catch` блоки.
+
+#### 2. Гілка Dev 2 (`fix/dev2-sst-compaction-planners`) — пакети `internal.io`, `sst`, `merge`, `compaction`
+
+1. **SSTable декодери, пошук та стійкість (баги #13, #16, #17, #18, саботажі #23, #31):**
+   * **Баг #13:** виправити `SparseIndex.findCandidateBlockIndex` / `DefaultTableHandle.scan`, щоб при пошуку/скані ключа, записи чи `RangeTombstone` якого перетинають межу блоку 4 КБ, не пропускався попередній блок.
+   * **Баги #16, #17, саботаж #23:** у `BloomFilter` та `SparseIndex` виконувати перевірку magic, версії та **CRC32 до алокації** масивів/списків (гарантовано `StorageException(ErrorCode.CORRUPTION)` без `OOM` або `UNSUPPORTED_FORMAT`), і перевірити покриття заголовка Bloom-блоку контрольною сумою.
+   * **Баг #18, саботаж #31:** у `DefaultSSTableFlusher.build` та `DefaultCompactor.buildSplit` гарантувати видалення створеного `.sst` при збої `syncDirectory` або провалі наступної розбитої таблиці, а також скидати лічильники блоків у `buildSplit`.
+2. **Контракт володіння `TableHandle` (Cluster E):**
+   * У `DefaultTableHandle`: розділити owner-посилання та reader-посилання (`pin()` / `unpin()`): `close()` ідемпотентно знімає лише owner-посилання (повторний `close()` не закриває таблицю, поки є активні `pin`), а `pin()` на закритому handle без живих посилань кидає виняток. Прибрати заглушені `catch` блоки та оновити застарілий коментар у `Compactor.java`.
+3. **Планувальники Compaction та Range Tombstones (баги #14, #15, Clusters F, G, саботаж #24):**
+   * **Баг #14 (Cluster G):** виправити `LeveledCompactionPlanner.isBaseGenerationIncluded`, щоб враховувались необрані старіші таблиці на самому цільовому рівні; використовувати `TableMeta.level` / рівень таблиці, уникати зайвого перекриття граничних ключів у `buildSplit`.
+   * **Баг #15, саботаж #24:** у `SizeTieredCompactionPlanner` запускати планування лише за наявності достатньої кількості таблиць менших за `targetFileSizeBytes` (щоб БД у стані спокою не зациклювалась у холостих ущільненнях), але передавати повний контекст старших таблиць для розрахунку `includesBaseGeneration`; гарантувати впорядкування таблиць за `sequence`, а не `fileId`.
+   * **Cluster F (оптимізація затінення):** централізувати відсортовану фільтрацію `RangeTombstone` (усунення квадратичної складності в `DefaultMergedIterator`) і видалити невикористовуваний дублікат `InternalRecord.RangeDelete.covers`.
+
+#### 3. Фінальний спільний етап (`test/oracles-and-final-docs`) — після мерджу гілок Dev 1 та Dev 2
+
+1. Розширити `TreeMapOracle`, `D-01` та генератори `jqwik` операціями `deleteRange`, `write(batch)`, `snapshot()`, рестартами (`open`/`close` з перезаписом у 3 сесіях), граничними ключами/довжинами (до 4063B) і прогонами на обох стратегіях (`SIZE_TIERED`, `LEVELED`).
+2. Додати наскрізні регресійні тести для всіх багів #8–#22, непійманих саботажів (#08, #12, #16, #23, #24, #27, #30, #31, #34), побітове пошкодження файлів WAL/SST/MANIFEST, повний fault-sweep кроків flush (`failOnNthIoCall`), конкурентний тест `maxOpenScans`, контракт `TableHandle`, прибрати `@SuppressWarnings("all")` у `DataBlockEncoderTest` та перейменувати `grader*`-методи.
+3. Провести фінальний прогін **JaCoCo (≥ 90%)**, **PITest (`STRONGER`, ≥ 80%)** без штучних виключень та перевірку **core LOC (≥ 6 000)** разом із фінальною синхронізацією документації.
 
 ## 8. Definition of Done (Критерії готовності)
 
