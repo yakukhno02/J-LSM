@@ -285,9 +285,36 @@ public final class BloomFilter {
         buffer.order(ByteOrder.BIG_ENDIAN);
 
         int startPos = buffer.position();
-        if (buffer.remaining() < HEADER_BYTES + Long.BYTES + TRAILER_CRC_BYTES) {
+        int remaining = buffer.remaining();
+        if (remaining < HEADER_BYTES + Long.BYTES + TRAILER_CRC_BYTES) {
             throw new StorageException(ErrorCode.CORRUPTION,
-                    "Insufficient bytes for BloomFilter block: " + buffer.remaining());
+                    "Insufficient bytes for BloomFilter block: " + remaining);
+        }
+
+        // Validate length bounds and trailing CRC32 before checking magic, version, or allocating word array.
+        int wordCount = buffer.getInt(startPos + 12);
+        if (wordCount <= 0 || wordCount > (64 * 1024 * 1024)) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Invalid wordCount in BloomFilter block: " + wordCount);
+        }
+
+        long requiredWordsBytes = (long) wordCount * Long.BYTES;
+        if (requiredWordsBytes > remaining - HEADER_BYTES - TRAILER_CRC_BYTES) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Truncated BloomFilter bit array: needed " + (requiredWordsBytes + HEADER_BYTES + TRAILER_CRC_BYTES)
+                            + " bytes, remaining " + remaining);
+        }
+
+        int payloadLen = HEADER_BYTES + (int) requiredWordsBytes;
+        int expectedCrc = buffer.getInt(startPos + payloadLen);
+
+        CRC32 crc32 = new CRC32();
+        crc32.update(buffer.slice(startPos, payloadLen));
+        int actualCrc = (int) crc32.getValue();
+
+        if (actualCrc != expectedCrc) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    String.format("BloomFilter CRC32 mismatch: expected 0x%08X, actual 0x%08X", expectedCrc, actualCrc));
         }
 
         int magic = buffer.getInt();
@@ -308,48 +335,18 @@ public final class BloomFilter {
                     "Invalid hashCount in BloomFilter block: " + hashCount);
         }
 
-        int wordCount = buffer.getInt();
-        if (wordCount <= 0 || wordCount > (64 * 1024 * 1024)) {
-            throw new StorageException(ErrorCode.CORRUPTION,
-                    "Invalid wordCount in BloomFilter block: " + wordCount);
-        }
-
+        buffer.getInt(); // wordCount (already validated)
         long insertedCount = buffer.getLong();
         if (insertedCount < 0) {
             throw new StorageException(ErrorCode.CORRUPTION,
                     "Negative insertedCount in BloomFilter block: " + insertedCount);
         }
 
-        long requiredWordsBytes = (long) wordCount * Long.BYTES;
-        if (buffer.remaining() < requiredWordsBytes + TRAILER_CRC_BYTES) {
-            throw new StorageException(ErrorCode.CORRUPTION,
-                    "Truncated BloomFilter bit array: needed " + (requiredWordsBytes + TRAILER_CRC_BYTES)
-                            + " bytes, remaining " + buffer.remaining());
-        }
-
         long[] words = new long[wordCount];
         for (int i = 0; i < wordCount; i++) {
             words[i] = buffer.getLong();
         }
-
-        int payloadEndPos = buffer.position();
-        int expectedCrc = buffer.getInt();
-        int payloadLen = payloadEndPos - startPos;
-
-        byte[] payloadBytes = new byte[payloadLen];
-        int endPos = buffer.position();
-        buffer.position(startPos);
-        buffer.get(payloadBytes);
-        buffer.position(endPos);
-
-        CRC32 crc32 = new CRC32();
-        crc32.update(payloadBytes);
-        int actualCrc = (int) crc32.getValue();
-
-        if (actualCrc != expectedCrc) {
-            throw new StorageException(ErrorCode.CORRUPTION,
-                    String.format("BloomFilter CRC32 mismatch: expected 0x%08X, actual 0x%08X", expectedCrc, actualCrc));
-        }
+        buffer.getInt(); // expectedCrc (already validated)
 
         return new BloomFilter(words, hashCount, insertedCount);
     }

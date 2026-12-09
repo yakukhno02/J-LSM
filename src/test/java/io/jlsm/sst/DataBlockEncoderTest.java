@@ -141,7 +141,6 @@ class DataBlockEncoderTest {
 
     @Test
     @DisplayName("FinishedBlock validates arguments, defensive copies, equals, and hashCode")
-    @SuppressWarnings("all")
     void testFinishedBlockEqualsHashCodeAndValidation() {
         DataBlockEncoder encoder = new DataBlockEncoder();
         encoder.append(1L, RecordKind.PUT, "k1".getBytes(StandardCharsets.UTF_8), "v1".getBytes(StandardCharsets.UTF_8));
@@ -156,8 +155,10 @@ class DataBlockEncoderTest {
         assertThat(b1).isEqualTo(b1);
         assertThat(b1).isEqualTo(b2);
         assertThat(b1.hashCode()).isEqualTo(b2.hashCode());
-        assertThat(b1.equals(null)).isFalse();
-        assertThat(b1.equals("not-a-block")).isFalse();
+        Object nullRef = null;
+        Object nonBlock = "not-a-block";
+        assertThat(b1.equals(nullRef)).isFalse();
+        assertThat(b1.equals(nonBlock)).isFalse();
         assertThat(b1).isNotEqualTo(bDiffCount);
         assertThat(b1).isNotEqualTo(bDiffKey);
         assertThat(b1).isNotEqualTo(bDiffBytes);

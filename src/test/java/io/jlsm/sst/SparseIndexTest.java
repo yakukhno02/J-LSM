@@ -153,5 +153,39 @@ class SparseIndexTest {
         assertThat(index.findCandidateBlockIndex(kF)).isEqualTo(2);
         assertThat(index.findCandidateBlockIndex(io.jlsm.internal.model.ByteKey.copyOf("z".getBytes(StandardCharsets.UTF_8))))
                 .isEqualTo(2);
+
+        // Duplicate firstKey across blocks: findCandidateBlockIndex picks first equal block,
+        // findFirstPossibleBlockIndex steps back to preceding block where earlier records of that key may reside.
+        io.jlsm.internal.model.ByteKey kA = io.jlsm.internal.model.ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
+        SparseIndex dupIndex = new SparseIndex(List.of(
+                new BlockMeta(32L, 4096, kA.bytes()),
+                new BlockMeta(4128L, 4096, kD.bytes()),
+                new BlockMeta(8224L, 4096, kD.bytes()),
+                new BlockMeta(12320L, 4096, kF.bytes())
+        ));
+        assertThat(dupIndex.findCandidateBlockIndex(kD)).isEqualTo(1);
+        assertThat(SparseIndex.findFirstPossibleBlockIndex(kD, dupIndex.blocks())).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("Decode rejects forged huge blockCount before allocation and catches signed offset bit-flips via CRC")
+    void testCorruptionBeforeAllocationAndSignedOffsetFlip() {
+        BlockMeta b0 = new BlockMeta(32L, 4096, "key1".getBytes(StandardCharsets.UTF_8));
+        byte[] valid = SparseIndex.encode(List.of(b0));
+
+        // 1. Huge blockCount (would OOM ArrayList if unchecked before CRC/bounds) -> CORRUPTION
+        byte[] hugeCount = valid.clone();
+        ByteBuffer.wrap(hugeCount).order(ByteOrder.BIG_ENDIAN).putInt(0, 1_000_000_000);
+        assertThatThrownBy(() -> SparseIndex.decode(ByteBuffer.wrap(hugeCount)))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 2. Flip sign bit of blockOffset (byte 4, mask 0x80) -> CORRUPTION (CRC mismatch)
+        byte[] signedFlip = valid.clone();
+        signedFlip[4] ^= (byte) 0x80;
+        assertThatThrownBy(() -> SparseIndex.decode(ByteBuffer.wrap(signedFlip)))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("Sparse index CRC32 mismatch");
+                });
     }
 }

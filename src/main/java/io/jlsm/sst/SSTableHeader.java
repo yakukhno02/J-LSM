@@ -130,6 +130,11 @@ public record SSTableHeader(
                     "Unsupported SSTable header version: " + version);
         }
 
+        if (fileId < 0 || blockSize <= 0) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Invalid SSTable header field: fileId=" + fileId + ", blockSize=" + blockSize);
+        }
+
         return new SSTableHeader(fileId, blockSize, version);
     }
 }

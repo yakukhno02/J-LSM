@@ -377,15 +377,28 @@ public final class LeveledCompactionPlanner implements CompactionPlanner {
         if (allSortedTables.isEmpty() || selected.isEmpty()) {
             return false;
         }
-        Set<TableHandle> selectedSet = new HashSet<>(selected);
-        if (!selectedSet.contains(allSortedTables.getFirst())) {
-            return false;
+        Set<Long> selectedIds = new HashSet<>(selected.size() * 2);
+        long maxSelectedMaxSeq = Long.MIN_VALUE;
+        for (TableHandle handle : selected) {
+            selectedIds.add(handle.id());
+            if (handle.maxSequence() > maxSelectedMaxSeq) {
+                maxSelectedMaxSeq = handle.maxSequence();
+            }
+        }
+
+        // Cannot purge tombstones if any unselected table anywhere (including targetLevel and deeper levels)
+        // has minSequence <= maxSelectedMaxSeq, or if any deeper level (L > targetLevel) still has unselected tables.
+        for (TableHandle live : allSortedTables) {
+            if (!selectedIds.contains(live.id()) && live.minSequence() <= maxSelectedMaxSeq) {
+                return false;
+            }
         }
 
         for (int l = targetLevel + 1; l < maxLevels; l++) {
-            List<TableHandle> deeperTables = levels.getOrDefault(l, List.of());
-            if (!deeperTables.isEmpty() && !selectedSet.containsAll(deeperTables)) {
-                return false;
+            for (TableHandle deeper : levels.getOrDefault(l, List.of())) {
+                if (!selectedIds.contains(deeper.id())) {
+                    return false;
+                }
             }
         }
 

@@ -82,6 +82,8 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
 
         ChannelIO channel = null;
         boolean success = false;
+        boolean promoted = false;
+        Throwable failure = null;
         try {
             channel = storageIO.createNew(tmpFile);
 
@@ -204,27 +206,41 @@ public final class DefaultSSTableFlusher implements SSTableFlusher {
 
             // 6. Atomic shadow file promotion (.sst.tmp -> .sst) and directory fsync
             storageIO.atomicMove(tmpFile, sstFile);
+            promoted = true;
             storageIO.syncDirectory(baseDir);
 
             success = true;
             return new TableMeta(fileId, minSeq, maxSeq, totalRecordCount, currentOffset);
 
         } catch (IOException e) {
-            throw new StorageException(ErrorCode.IO, "I/O error while building SSTable for fileId: " + fileId, e);
-        } catch (StorageException | RuntimeException e) {
+            StorageException wrapped = new StorageException(ErrorCode.IO, "I/O error while building SSTable for fileId: " + fileId, e);
+            failure = wrapped;
+            throw wrapped;
+        } catch (StorageException | RuntimeException | Error e) {
+            failure = e;
             throw e;
         } catch (Exception e) {
-            throw new StorageException(ErrorCode.IO, "Unexpected error building SSTable for fileId: " + fileId, e);
+            StorageException wrapped = new StorageException(ErrorCode.IO, "Unexpected error building SSTable for fileId: " + fileId, e);
+            failure = wrapped;
+            throw wrapped;
         } finally {
             if (channel != null) {
                 try {
                     channel.close();
-                } catch (IOException ignored) {}
+                } catch (IOException closeEx) {
+                    if (failure != null) {
+                        failure.addSuppressed(closeEx);
+                    }
+                }
             }
             if (!success) {
                 try {
-                    storageIO.deleteIfExists(tmpFile);
-                } catch (Exception ignored) {}
+                    storageIO.deleteIfExists(promoted ? sstFile : tmpFile);
+                } catch (IOException | RuntimeException cleanupEx) {
+                    if (failure != null) {
+                        failure.addSuppressed(cleanupEx);
+                    }
+                }
             }
         }
     }

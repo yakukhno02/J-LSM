@@ -16,7 +16,8 @@ public interface Compactor {
 
     // Виконує K-Way Merge переданих таблиць в один вихідний файл.
     // Якщо всі таблиці порожні або всі записи знищені Tombstones, повертає Optional.empty().
-    // retainTombstones = true використовується лише при Recovery. У normal compaction = false!
+    // retainTombstones визначається через CompactionPlan.retainTombstones() (!includesBaseGeneration):
+    // false при ущільненні з базовим поколінням, true при minor compaction чи неповному охопленні.
     Optional<TableMeta> build(long outputId, List<TableHandle> pinnedInputs, boolean retainTombstones)
             throws StorageException;
 
