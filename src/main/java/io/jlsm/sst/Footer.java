@@ -123,6 +123,14 @@ public record Footer(
                     "Unsupported SSTable format version: " + formatVersion);
         }
 
+        if (indexOffset < 0 || indexLength < 0 || totalRecordCount < 0 || blockCount < 0) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Negative field in SSTable footer: indexOffset=" + indexOffset
+                            + ", indexLength=" + indexLength
+                            + ", totalRecordCount=" + totalRecordCount
+                            + ", blockCount=" + blockCount);
+        }
+
         return new Footer(indexOffset, indexLength, totalRecordCount, blockCount, formatVersion);
     }
 }

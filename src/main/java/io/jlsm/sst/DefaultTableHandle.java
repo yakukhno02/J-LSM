@@ -28,6 +28,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class DefaultTableHandle implements TableHandle {
 
+    private static final System.Logger LOGGER = System.getLogger(DefaultTableHandle.class.getName());
+    private static final int OWNER_BIT = 1;
+    private static final int PIN_STEP = 2;
+
     private final ChannelIO channel;
     private final SSTableHeader header;
     private final Footer footer;
@@ -36,7 +40,7 @@ public final class DefaultTableHandle implements TableHandle {
     private final long minSequence;
     private final long maxSequence;
     private final long fileSize;
-    private final AtomicInteger refCount = new AtomicInteger(1);
+    private final AtomicInteger refState = new AtomicInteger(OWNER_BIT);
     private volatile boolean closed;
     private volatile ByteKey cachedLastKey;
     private volatile List<RangeTombstone> cachedRangeTombstones;
@@ -96,7 +100,9 @@ public final class DefaultTableHandle implements TableHandle {
         } catch (Exception e) {
             try {
                 channel.close();
-            } catch (IOException ignored) {}
+            } catch (IOException closeEx) {
+                e.addSuppressed(closeEx);
+            }
             if (e instanceof StorageException se) {
                 throw se;
             }
@@ -135,10 +141,29 @@ public final class DefaultTableHandle implements TableHandle {
         // 2. Read and decode 40-byte Footer
         Footer footer = Footer.decode(readBuffer(channel, size - Footer.FOOTER_SIZE, Footer.FOOTER_SIZE));
 
-        // 3. Validate index offsets from footer
-        long dataEndOffset = SSTableHeader.HEADER_SIZE + (long) footer.blockCount() * header.blockSize();
+        // 3. Validate signedness and overflow-safe bounds from header & footer
+        if (header.blockSize() <= 0
+                || footer.blockCount() < 0
+                || footer.indexLength() < 0
+                || footer.totalRecordCount() < 0) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Invalid negative or zero structural field in SSTable header/footer for fileSize " + size);
+        }
+
+        long maxDataAndMetaEnd = size - Footer.FOOTER_SIZE;
+        long dataBytes = (long) footer.blockCount() * header.blockSize();
+        if ((footer.blockCount() > 0 && dataBytes / header.blockSize() != footer.blockCount())
+                || dataBytes > maxDataAndMetaEnd - SSTableHeader.HEADER_SIZE) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Invalid data block span in footer: blockCount=" + footer.blockCount()
+                            + ", blockSize=" + header.blockSize() + ", fileSize=" + size);
+        }
+
+        long dataEndOffset = SSTableHeader.HEADER_SIZE + dataBytes;
         if (footer.indexOffset() < dataEndOffset
-                || footer.indexOffset() + footer.indexLength() > size - Footer.FOOTER_SIZE) {
+                || footer.indexOffset() > maxDataAndMetaEnd
+                || footer.indexLength() > maxDataAndMetaEnd - footer.indexOffset()
+                || footer.indexLength() > Integer.MAX_VALUE) {
             throw new StorageException(ErrorCode.CORRUPTION,
                     "Invalid index bounds in footer: offset " + footer.indexOffset()
                             + ", length " + footer.indexLength() + ", file size " + size);
@@ -244,73 +269,119 @@ public final class DefaultTableHandle implements TableHandle {
 
     @Override
     public Optional<ByteKey> lastKey() throws StorageException {
-        if (cachedLastKey != null) {
-            return Optional.of(cachedLastKey);
-        }
-        List<BlockMeta> blocks = sparseIndex.blocks();
-        if (blocks.isEmpty()) {
-            return Optional.empty();
-        }
-        BlockMeta lastBlock = blocks.getLast();
-        final List<InternalRecord> records;
+        pinForOperation();
         try {
-            records = DataBlockDecoder.readAndDecode(channel, lastBlock.blockOffset());
-        } catch (IOException e) {
-            throw new StorageException(ErrorCode.IO,
-                    "I/O error reading last block of SSTable " + id() + " at offset " + lastBlock.blockOffset(), e);
+            if (cachedLastKey != null) {
+                return Optional.of(cachedLastKey);
+            }
+            List<BlockMeta> blocks = sparseIndex.blocks();
+            if (blocks.isEmpty()) {
+                return Optional.empty();
+            }
+            BlockMeta lastBlock = blocks.getLast();
+            final List<InternalRecord> records;
+            try {
+                records = DataBlockDecoder.readAndDecode(channel, lastBlock.blockOffset());
+            } catch (IOException e) {
+                throw new StorageException(ErrorCode.IO,
+                        "I/O error reading last block of SSTable " + id() + " at offset " + lastBlock.blockOffset(), e);
+            }
+            if (records.isEmpty()) {
+                throw new StorageException(ErrorCode.CORRUPTION,
+                        "Last data block of SSTable " + id() + " contains zero records");
+            }
+            cachedLastKey = records.getLast().key();
+            return Optional.of(cachedLastKey);
+        } finally {
+            unpin();
         }
-        if (records.isEmpty()) {
-            throw new StorageException(ErrorCode.CORRUPTION,
-                    "Last data block of SSTable " + id() + " contains zero records");
-        }
-        cachedLastKey = records.getLast().key();
-        return Optional.of(cachedLastKey);
     }
 
+    @Override
     public void pin() {
-        refCount.incrementAndGet();
+        while (true) {
+            int cur = refState.get();
+            if (cur == 0) {
+                throw new IllegalStateException("Cannot pin closed TableHandle for tableId " + id());
+            }
+            if (cur > Integer.MAX_VALUE - PIN_STEP) {
+                throw new IllegalStateException("Too many active pins for tableId " + id());
+            }
+            if (refState.compareAndSet(cur, cur + PIN_STEP)) {
+                return;
+            }
+        }
     }
 
+    @Override
     public void unpin() {
-        if (refCount.decrementAndGet() <= 0) {
-            closeChannel();
+        while (true) {
+            int cur = refState.get();
+            if ((cur >>> 1) == 0) {
+                throw new IllegalStateException("Cannot unpin TableHandle with zero active pins for tableId " + id());
+            }
+            int next = cur - PIN_STEP;
+            if (refState.compareAndSet(cur, next)) {
+                if (next == 0) {
+                    closeChannel();
+                }
+                return;
+            }
         }
     }
 
     @Override
     public void close() {
-        unpin();
+        while (true) {
+            int cur = refState.get();
+            if ((cur & OWNER_BIT) == 0) {
+                return;
+            }
+            int next = cur & ~OWNER_BIT;
+            if (refState.compareAndSet(cur, next)) {
+                if (next == 0) {
+                    closeChannel();
+                }
+                return;
+            }
+        }
     }
 
+    @Override
     public boolean isClosed() {
-        return closed || refCount.get() <= 0;
+        return closed || refState.get() == 0;
     }
 
     @Override
     public List<RangeTombstone> rangeTombstones() throws StorageException {
-        if (cachedRangeTombstones != null) {
-            return cachedRangeTombstones;
-        }
-        synchronized (this) {
+        pinForOperation();
+        try {
             if (cachedRangeTombstones != null) {
                 return cachedRangeTombstones;
             }
-            List<RangeTombstone> list = new ArrayList<>();
-            try {
-                for (BlockMeta block : sparseIndex.blocks()) {
-                    List<InternalRecord> records = DataBlockDecoder.readAndDecode(channel, block.blockOffset());
-                    for (InternalRecord r : records) {
-                        if (r instanceof InternalRecord.RangeDelete rd) {
-                            list.add(rd.toRangeTombstone());
+            synchronized (this) {
+                if (cachedRangeTombstones != null) {
+                    return cachedRangeTombstones;
+                }
+                List<RangeTombstone> list = new ArrayList<>();
+                try {
+                    for (BlockMeta block : sparseIndex.blocks()) {
+                        List<InternalRecord> records = DataBlockDecoder.readAndDecode(channel, block.blockOffset());
+                        for (InternalRecord r : records) {
+                            if (r instanceof InternalRecord.RangeDelete rd) {
+                                list.add(rd.toRangeTombstone());
+                            }
                         }
                     }
+                } catch (IOException e) {
+                    throw new StorageException(ErrorCode.IO,
+                            "I/O error scanning range tombstones for SSTable " + id(), e);
                 }
-            } catch (IOException e) {
-                throw new StorageException(ErrorCode.IO,
-                        "I/O error scanning range tombstones for SSTable " + id(), e);
+                cachedRangeTombstones = Collections.unmodifiableList(list);
+                return cachedRangeTombstones;
             }
-            cachedRangeTombstones = Collections.unmodifiableList(list);
-            return cachedRangeTombstones;
+        } finally {
+            unpin();
         }
     }
 
@@ -318,69 +389,76 @@ public final class DefaultTableHandle implements TableHandle {
      * Performs an efficient point search in this SSTable for the given key using BloomFilter pruning
      * followed by binary search on SparseIndex.
      */
+    @Override
     public Optional<InternalRecord> get(ByteKey key) throws StorageException {
         Objects.requireNonNull(key, "key cannot be null");
-        ensureOpen();
-
-        if (bloomFilter != null && !bloomFilter.mightContain(key)) {
-            return Optional.empty();
-        }
-
-        // Check if key is strictly smaller than the first key of the entire SSTable
-        Optional<ByteKey> minKey = firstKey();
-        if (minKey.isEmpty() || key.compareTo(minKey.get()) < 0) {
-            return Optional.empty();
-        }
-
-        List<BlockMeta> blocks = sparseIndex.blocks();
-        int candidateIndex = sparseIndex.findCandidateBlockIndex(key);
-        if (candidateIndex < 0) {
-            return Optional.empty();
-        }
-
-        int startIndex = candidateIndex;
-        while (startIndex > 0 && ByteKey.copyOf(blocks.get(startIndex).firstKey()).equals(key)) {
-            startIndex--;
-        }
-
-        InternalRecord best = null;
-        for (int i = startIndex; i < blocks.size(); i++) {
-            BlockMeta meta = blocks.get(i);
-            if (i > startIndex && ByteKey.copyOf(meta.firstKey()).compareTo(key) > 0) {
-                break;
+        pinForOperation();
+        try {
+            if (bloomFilter != null && !bloomFilter.mightContain(key)) {
+                return Optional.empty();
             }
-            List<InternalRecord> records;
-            try {
-                records = DataBlockDecoder.readAndDecode(channel, meta.blockOffset());
-            } catch (IOException e) {
-                throw new StorageException(ErrorCode.IO,
-                        "Failed to read data block at offset " + meta.blockOffset() + " for tableId: " + id(), e);
+
+            // Check if key is strictly smaller than the first key of the entire SSTable
+            Optional<ByteKey> minKey = firstKey();
+            if (minKey.isEmpty() || key.compareTo(minKey.get()) < 0) {
+                return Optional.empty();
             }
-            for (InternalRecord record : records) {
-                int cmp = record.key().compareTo(key);
-                if (cmp == 0) {
-                    if (best == null || record.sequence() > best.sequence()) {
-                        best = record;
+
+            List<BlockMeta> blocks = sparseIndex.blocks();
+            int startIndex = SparseIndex.findFirstPossibleBlockIndex(key, blocks);
+            if (startIndex < 0) {
+                return Optional.empty();
+            }
+
+            InternalRecord best = null;
+            for (int i = startIndex; i < blocks.size(); i++) {
+                BlockMeta meta = blocks.get(i);
+                if (i > startIndex && ByteKey.copyOf(meta.firstKey()).compareTo(key) > 0) {
+                    break;
+                }
+                List<InternalRecord> records;
+                try {
+                    records = DataBlockDecoder.readAndDecode(channel, meta.blockOffset());
+                } catch (IOException e) {
+                    throw new StorageException(ErrorCode.IO,
+                            "Failed to read data block at offset " + meta.blockOffset() + " for tableId: " + id(), e);
+                }
+                for (InternalRecord record : records) {
+                    int cmp = record.key().compareTo(key);
+                    if (cmp == 0) {
+                        if (best == null || record.sequence() > best.sequence()) {
+                            best = record;
+                        }
+                    } else if (cmp > 0) {
+                        return Optional.ofNullable(best);
                     }
-                } else if (cmp > 0) {
-                    return Optional.ofNullable(best);
                 }
             }
+            return Optional.ofNullable(best);
+        } finally {
+            unpin();
         }
-        return Optional.ofNullable(best);
     }
 
     /**
      * Returns a {@link RecordCursor} streaming entries within {@code [fromKey, toKey)} from this SSTable.
      */
+    @Override
     public RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException {
-        ensureOpen();
-        return new SingleTableCursor(fromKey, toKey);
+        pinForOperation();
+        try {
+            return new SingleTableCursor(fromKey, toKey);
+        } catch (Throwable t) {
+            unpin();
+            throw t;
+        }
     }
 
-    private void ensureOpen() throws StorageException {
-        if (isClosed()) {
-            throw new StorageException(ErrorCode.CLOSED, "TableHandle for tableId " + id() + " is closed");
+    private void pinForOperation() throws StorageException {
+        try {
+            pin();
+        } catch (IllegalStateException e) {
+            throw new StorageException(ErrorCode.CLOSED, "TableHandle for tableId " + id() + " is closed", e);
         }
     }
 
@@ -388,7 +466,10 @@ public final class DefaultTableHandle implements TableHandle {
         closed = true;
         try {
             channel.close();
-        } catch (IOException ignored) {}
+        } catch (IOException e) {
+            LOGGER.log(System.Logger.Level.WARNING,
+                    "Failed closing channel for SSTable handle " + header.fileId(), e);
+        }
     }
 
     private static ByteBuffer readBuffer(ChannelIO channel, long offset, int length) throws StorageException {
@@ -410,15 +491,14 @@ public final class DefaultTableHandle implements TableHandle {
         SingleTableCursor(ByteKey fromKey, ByteKey toKey) {
             this.fromKey = fromKey;
             this.toKey = toKey;
-            pin();
 
             List<BlockMeta> blocks = sparseIndex.blocks();
-            if (blocks.isEmpty() || (fromKey != null && toKey != null && fromKey.compareTo(toKey) > 0)) {
+            if (blocks.isEmpty() || (fromKey != null && toKey != null && fromKey.compareTo(toKey) >= 0)) {
                 this.currentBlockIndex = blocks.size(); // EOF
             } else if (fromKey == null) {
                 this.currentBlockIndex = 0;
             } else {
-                int start = sparseIndex.findCandidateBlockIndex(fromKey);
+                int start = SparseIndex.findFirstPossibleBlockIndex(fromKey, blocks);
                 this.currentBlockIndex = Math.max(0, start);
             }
         }

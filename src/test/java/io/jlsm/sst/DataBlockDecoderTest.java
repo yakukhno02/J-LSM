@@ -185,4 +185,57 @@ class DataBlockDecoderTest {
         assertThat(rd.fromKey()).isEqualTo(ByteKey.copyOf("alpha".getBytes(StandardCharsets.UTF_8)));
         assertThat(rd.toKey()).isEqualTo(ByteKey.copyOf("omega".getBytes(StandardCharsets.UTF_8)));
     }
+
+    @Test
+    @DisplayName("Validates recordCount OOM guard, exact usedBytes boundary, sequence sign, DELETE valLen, and RANGE_DELETE bounds")
+    void testExactCorruptionBoundaries() {
+        DataBlockEncoder encoder = new DataBlockEncoder();
+        encoder.append(5L, RecordKind.PUT, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8));
+        byte[] valid = encoder.finishBlock().blockBytes();
+
+        // 1. Huge recordCount with valid CRC must fail with CORRUPTION before ArrayList OOM
+        byte[] hugeCount = valid.clone();
+        recomputeBlockCrc(hugeCount, bb -> bb.putInt(0, Integer.MAX_VALUE));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(hugeCount))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 2. Mismatched usedBytes (larger than actual parsed end) -> CORRUPTION
+        byte[] badUsed = valid.clone();
+        recomputeBlockCrc(badUsed, bb -> bb.putInt(4, 100));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(badUsed))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 3. Negative sequence -> CORRUPTION
+        byte[] negSeq = valid.clone();
+        recomputeBlockCrc(negSeq, bb -> bb.putLong(8, -1L));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(negSeq))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 4. DELETE with non-zero valLen -> CORRUPTION
+        DataBlockEncoder delEnc = new DataBlockEncoder();
+        delEnc.append(1L, RecordKind.DELETE, "k".getBytes(StandardCharsets.UTF_8), null);
+        byte[] badDel = delEnc.finishBlock().blockBytes();
+        recomputeBlockCrc(badDel, bb -> {
+            bb.putInt(4, 29); // usedBytes + 3 so bounds don't fail first
+            bb.putInt(20, 3); // valLen = 3 for DELETE
+        });
+        assertThatThrownBy(() -> DataBlockDecoder.decode(badDel))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 5. RANGE_DELETE with inverted bounds (fromKey >= toKey) -> CORRUPTION
+        DataBlockEncoder rdEnc = new DataBlockEncoder();
+        rdEnc.append(1L, RecordKind.RANGE_DELETE, "a".getBytes(StandardCharsets.UTF_8), "z".getBytes(StandardCharsets.UTF_8));
+        byte[] badRange = rdEnc.finishBlock().blockBytes();
+        recomputeBlockCrc(badRange, bb -> bb.put(25, (byte) 'z')); // fromKey becomes "z" >= toKey "z"
+        assertThatThrownBy(() -> DataBlockDecoder.decode(badRange))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+    }
+
+    private static void recomputeBlockCrc(byte[] block, java.util.function.Consumer<ByteBuffer> mutator) {
+        ByteBuffer bb = ByteBuffer.wrap(block);
+        mutator.accept(bb);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(block, 0, DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT);
+        bb.putInt(DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT, (int) crc.getValue());
+    }
 }

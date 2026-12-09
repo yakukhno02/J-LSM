@@ -335,6 +335,39 @@ class DefaultMergedIteratorTest {
         }
     }
 
+    @Test
+    @DisplayName("Cluster F: sweep-line RangeTombstone window handles many disjoint ranges and evicts passed intervals cleanly")
+    void testSweepLineRangeTombstoneWindow() throws Exception {
+        List<InternalRecord> recs = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            recs.add(put(String.format("k-%04d", i), "v-" + i, 5L));
+        }
+
+        // Pre-existing initial tombstones: one entirely before all keys, several disjoint slices, one after
+        List<RangeTombstone> initial = List.of(
+                new RangeTombstone(key("000"), key("111"), 10L),
+                new RangeTombstone(key("k-0010"), key("k-0020"), 10L),
+                new RangeTombstone(key("k-0100"), key("k-0110"), 10L),
+                new RangeTombstone(key("z-000"), key("z-999"), 10L)
+        );
+        // Dynamic stream includes an overlapping wider delete covering [k-0050, k-0060)
+        List<InternalRecord> dyn = List.of(
+                new InternalRecord.RangeDelete(key("k-0050"), key("k-0060"), 10L)
+        );
+
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(
+                List.of(new ListRecordCursor(recs), new ListRecordCursor(dyn)), false, initial)) {
+            List<String> surviving = new ArrayList<>();
+            while (iter.advance()) {
+                surviving.add(new String(iter.current().key().bytes(), StandardCharsets.UTF_8));
+            }
+            // 200 - 10 ([10..20)) - 10 ([50..60)) - 10 ([100..110)) = 170 surviving keys
+            assertThat(surviving).hasSize(170);
+            assertThat(surviving).doesNotContain("k-0010", "k-0019", "k-0050", "k-0059", "k-0100", "k-0109");
+            assertThat(surviving).contains("k-0009", "k-0020", "k-0049", "k-0060", "k-0099", "k-0110");
+        }
+    }
+
     private static final class ListRecordCursor implements RecordCursor {
         private final List<InternalRecord> records;
         private int index = -1;

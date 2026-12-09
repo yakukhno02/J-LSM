@@ -2,12 +2,15 @@ package io.jlsm.merge;
 
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
+import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.PriorityQueue;
@@ -21,13 +24,17 @@ import java.util.Queue;
  * 2. Secondary order: descending by sequence number (latest version wins).
  * 3. Deduplication: multiple versions of the same key are collapsed to the highest sequence.
  * 4. Tombstone handling: point and range tombstones can be filtered out (for scans) or retained (for compaction).
+ *    Active range tombstones are maintained via a sweep-line window sorted by {@code fromKey} and evicted once
+ *    the key cursor reaches {@code toKey}.
  */
 public final class DefaultMergedIterator implements MergedIterator {
 
     private final List<RecordCursor> inputs;
     private final PriorityQueue<CursorHead> heap;
     private final boolean retainTombstones;
-    private final List<RangeTombstone> rangeTombstones;
+    private final List<RangeTombstone> sortedInitialTombstones;
+    private int nextInitialTombstoneIndex;
+    private final PriorityQueue<RangeTombstone> activeTombstones;
     private final Queue<InternalRecord> deferredRecords;
     private InternalRecord currentRecord;
     private boolean closed;
@@ -42,7 +49,9 @@ public final class DefaultMergedIterator implements MergedIterator {
         this.inputs = new ArrayList<>(inputs);
         this.heap = new PriorityQueue<>();
         this.retainTombstones = retainTombstones;
-        this.rangeTombstones = new ArrayList<>(rangeTombstones);
+        this.sortedInitialTombstones = new ArrayList<>(rangeTombstones);
+        this.sortedInitialTombstones.sort(Comparator.comparing(RangeTombstone::fromKey));
+        this.activeTombstones = new PriorityQueue<>(Comparator.comparing(RangeTombstone::toKey));
         this.deferredRecords = new ArrayDeque<>();
 
         for (int i = 0; i < this.inputs.size(); i++) {
@@ -68,6 +77,9 @@ public final class DefaultMergedIterator implements MergedIterator {
                 break;
             }
             InternalRecord winner = winnerHead.current();
+            ByteKey currentKey = winner.key();
+
+            advanceTombstoneWindow(currentKey);
 
             // Advance the winning cursor
             advanceCursorAndReinsert(winnerHead);
@@ -75,12 +87,12 @@ public final class DefaultMergedIterator implements MergedIterator {
             // Deduplicate all cursors at winner.key(), but preserve any RangeDelete records since
             // they cover [fromKey, toKey) beyond the single point key.
             List<InternalRecord.RangeDelete> duplicateRangeDeletes = null;
-            while (!heap.isEmpty() && heap.peek().current().key().equals(winner.key())) {
+            while (!heap.isEmpty() && heap.peek().current().key().equals(currentKey)) {
                 CursorHead duplicateHead = heap.poll();
                 if (duplicateHead != null) {
                     InternalRecord duplicate = duplicateHead.current();
                     if (duplicate instanceof InternalRecord.RangeDelete rd) {
-                        rangeTombstones.add(rd.toRangeTombstone());
+                        activeTombstones.add(rd.toRangeTombstone());
                         if (retainTombstones) {
                             if (duplicateRangeDeletes == null) {
                                 duplicateRangeDeletes = new ArrayList<>();
@@ -94,20 +106,20 @@ public final class DefaultMergedIterator implements MergedIterator {
 
             // Dynamically register range tombstone if winner is a RangeDelete
             if (winner instanceof InternalRecord.RangeDelete rd) {
-                rangeTombstones.add(rd.toRangeTombstone());
+                activeTombstones.add(rd.toRangeTombstone());
             }
 
             if (duplicateRangeDeletes != null) {
                 for (InternalRecord.RangeDelete rd : duplicateRangeDeletes) {
-                    if (!isRangeDeleteSubsumed(rd, rangeTombstones)) {
+                    if (!isRangeDeleteSubsumed(rd, activeTombstones)) {
                         deferredRecords.add(rd);
                     }
                 }
             }
 
             boolean shadowedByRangeTombstone = (winner instanceof InternalRecord.RangeDelete rd)
-                    ? isRangeDeleteSubsumed(rd, rangeTombstones)
-                    : isPointRecordShadowed(winner, rangeTombstones);
+                    ? isRangeDeleteSubsumed(rd, activeTombstones)
+                    : isPointRecordShadowed(winner, activeTombstones);
 
             if (shadowedByRangeTombstone || (winner.isTombstone() && !retainTombstones)) {
                 if (!deferredRecords.isEmpty()) {
@@ -125,7 +137,20 @@ public final class DefaultMergedIterator implements MergedIterator {
         return false;
     }
 
-    private static boolean isPointRecordShadowed(InternalRecord record, List<RangeTombstone> tombstones) {
+    private void advanceTombstoneWindow(ByteKey currentKey) {
+        while (nextInitialTombstoneIndex < sortedInitialTombstones.size()
+                && sortedInitialTombstones.get(nextInitialTombstoneIndex).fromKey().compareTo(currentKey) <= 0) {
+            RangeTombstone rt = sortedInitialTombstones.get(nextInitialTombstoneIndex++);
+            if (rt.toKey().compareTo(currentKey) > 0) {
+                activeTombstones.add(rt);
+            }
+        }
+        while (!activeTombstones.isEmpty() && activeTombstones.peek().toKey().compareTo(currentKey) <= 0) {
+            activeTombstones.poll();
+        }
+    }
+
+    private static boolean isPointRecordShadowed(InternalRecord record, Collection<RangeTombstone> tombstones) {
         for (RangeTombstone rt : tombstones) {
             if (rt.covers(record.key(), record.sequence())) {
                 return true;
@@ -134,7 +159,7 @@ public final class DefaultMergedIterator implements MergedIterator {
         return false;
     }
 
-    private static boolean isRangeDeleteSubsumed(InternalRecord.RangeDelete rd, List<RangeTombstone> tombstones) {
+    private static boolean isRangeDeleteSubsumed(InternalRecord.RangeDelete rd, Collection<RangeTombstone> tombstones) {
         for (RangeTombstone rt : tombstones) {
             if (rt.sequenceNumber() > rd.sequence()
                     && rt.fromKey().compareTo(rd.fromKey()) <= 0

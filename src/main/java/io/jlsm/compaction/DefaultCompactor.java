@@ -3,6 +3,7 @@ package io.jlsm.compaction;
 import io.jlsm.api.ErrorCode;
 import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.StorageIO;
+import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
@@ -76,18 +77,26 @@ public final class DefaultCompactor implements Compactor {
         }
 
         List<RecordCursor> cursors = openCursors(pinnedInputs);
-        List<RangeTombstone> rangeTombstones = new ArrayList<>();
-        for (TableHandle handle : pinnedInputs) {
-            rangeTombstones.addAll(handle.rangeTombstones());
+        List<RangeTombstone> rangeTombstones;
+        DefaultMergedIterator merged;
+        try {
+            rangeTombstones = new ArrayList<>();
+            for (TableHandle handle : pinnedInputs) {
+                rangeTombstones.addAll(handle.rangeTombstones());
+            }
+            merged = new DefaultMergedIterator(cursors, retainTombstones, rangeTombstones);
+        } catch (Throwable t) {
+            closeCursorsOnFailure(cursors, t);
+            throw t;
         }
-        try (DefaultMergedIterator merged = new DefaultMergedIterator(cursors, retainTombstones, rangeTombstones)) {
-            if (!merged.advance()) {
+        try (DefaultMergedIterator managedMerged = merged) {
+            if (!managedMerged.advance()) {
                 // All input tables are empty or all records were annihilated by tombstones
                 return Optional.empty();
             }
 
-            InternalRecord firstRecord = merged.current();
-            RecordCursor peekedCursor = new PrependRecordCursor(firstRecord, merged);
+            InternalRecord firstRecord = managedMerged.current();
+            RecordCursor peekedCursor = new PrependRecordCursor(firstRecord, managedMerged);
             TableMeta meta = flusher.build(outputId, peekedCursor);
             return Optional.of(meta);
         }
@@ -124,17 +133,25 @@ public final class DefaultCompactor implements Compactor {
 
         List<RecordCursor> cursors = openCursors(pinnedInputs);
         List<TableMeta> producedTables = new ArrayList<>();
-        List<RangeTombstone> rangeTombstones = new ArrayList<>();
-        for (TableHandle handle : pinnedInputs) {
-            rangeTombstones.addAll(handle.rangeTombstones());
+        List<RangeTombstone> rangeTombstones;
+        DefaultMergedIterator merged;
+        try {
+            rangeTombstones = new ArrayList<>();
+            for (TableHandle handle : pinnedInputs) {
+                rangeTombstones.addAll(handle.rangeTombstones());
+            }
+            merged = new DefaultMergedIterator(cursors, retainTombstones, rangeTombstones);
+        } catch (Throwable t) {
+            closeCursorsOnFailure(cursors, t);
+            throw t;
         }
 
-        try (DefaultMergedIterator merged = new DefaultMergedIterator(cursors, retainTombstones, rangeTombstones)) {
-            if (!merged.advance()) {
+        try (DefaultMergedIterator managedMerged = merged) {
+            if (!managedMerged.advance()) {
                 return List.of();
             }
 
-            SplitRecordCursor splitCursor = new SplitRecordCursor(merged, targetFileSizeBytes);
+            SplitRecordCursor splitCursor = new SplitRecordCursor(managedMerged, targetFileSizeBytes);
             while (splitCursor.hasRemainingPartitions()) {
                 long fileId = nextFileIdSupplier.getAsLong();
                 if (fileId < 0) {
@@ -146,11 +163,12 @@ public final class DefaultCompactor implements Compactor {
             }
             return Collections.unmodifiableList(producedTables);
         } catch (StorageException | RuntimeException e) {
-            cleanupProducedTables(producedTables);
+            cleanupProducedTables(producedTables, e);
             throw e;
         } catch (Exception e) {
-            cleanupProducedTables(producedTables);
-            throw new StorageException(ErrorCode.IO, "Unexpected failure during split compaction", e);
+            StorageException wrapped = new StorageException(ErrorCode.IO, "Unexpected failure during split compaction", e);
+            cleanupProducedTables(producedTables, wrapped);
+            throw wrapped;
         }
     }
 
@@ -163,7 +181,7 @@ public final class DefaultCompactor implements Compactor {
             }
             return cursors;
         } catch (Exception e) {
-            closeQuietly(cursors);
+            closeCursorsOnFailure(cursors, e);
             if (e instanceof StorageException se) {
                 throw se;
             }
@@ -174,24 +192,26 @@ public final class DefaultCompactor implements Compactor {
         }
     }
 
-    private void cleanupProducedTables(List<TableMeta> producedTables) {
+    private void cleanupProducedTables(List<TableMeta> producedTables, Throwable failure) {
         if (producedTables.isEmpty()) {
             return;
         }
         for (TableMeta meta : producedTables) {
             try {
                 flusher.deleteTableIfExists(meta.tableId());
-            } catch (IOException | RuntimeException ignored) {
+            } catch (IOException | RuntimeException cleanupEx) {
+                failure.addSuppressed(cleanupEx);
             }
         }
     }
 
-    private static void closeQuietly(List<RecordCursor> cursors) {
+    private static void closeCursorsOnFailure(List<RecordCursor> cursors, Throwable failure) {
         for (RecordCursor cursor : cursors) {
             if (cursor != null) {
                 try {
                     cursor.close();
-                } catch (Exception ignored) {
+                } catch (Exception closeEx) {
+                    failure.addSuppressed(closeEx);
                 }
             }
         }
@@ -270,6 +290,7 @@ public final class DefaultCompactor implements Compactor {
         private int blocksInPartition;
         private int currentBlockPayloadUsed;
         private long sparseIndexPayloadBytes;
+        private ByteKey lastAcceptedKeyInPartition;
 
         SplitRecordCursor(RecordCursor positionedDelegate, long targetFileSizeBytes) {
             this.delegate = positionedDelegate;
@@ -289,6 +310,7 @@ public final class DefaultCompactor implements Compactor {
             this.blocksInPartition = 0;
             this.currentBlockPayloadUsed = 0;
             this.sparseIndexPayloadBytes = 8L; // 4B blockCount + 4B indexCRC32
+            this.lastAcceptedKeyInPartition = null;
         }
 
         @Override
@@ -335,7 +357,9 @@ public final class DefaultCompactor implements Compactor {
                     + nextIndexBytes
                     + Footer.FOOTER_SIZE;
 
-            if (recordsInPartition > 0 && projectedFileSize > targetFileSizeBytes) {
+            boolean sameKeyAsPrevious = lastAcceptedKeyInPartition != null
+                    && lastAcceptedKeyInPartition.equals(candidate.key());
+            if (recordsInPartition > 0 && !sameKeyAsPrevious && projectedFileSize > targetFileSizeBytes) {
                 // Hold candidate as pendingRecord for the next SSTable partition
                 pendingRecord = candidate;
                 partitionEnded = true;
@@ -346,6 +370,7 @@ public final class DefaultCompactor implements Compactor {
             // Accept candidate into the current SSTable partition
             pendingRecord = null;
             currentRecord = candidate;
+            lastAcceptedKeyInPartition = candidate.key();
             recordsInPartition = nextRecords;
             blocksInPartition = nextBlocks;
             sparseIndexPayloadBytes = nextIndexBytes;

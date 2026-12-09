@@ -83,21 +83,32 @@ public final class DefaultDiskStorageReader implements DiskStorageReader {
 
         List<RecordCursor> cursors = new ArrayList<>(pinnedTables.size());
         List<RangeTombstone> rangeTombstones = new ArrayList<>();
-        for (TableHandle handle : pinnedTables) {
-            if (handle.minSequence() > maxSequence) {
-                continue;
+        try {
+            for (TableHandle handle : pinnedTables) {
+                if (handle.minSequence() > maxSequence) {
+                    continue;
+                }
+                for (RangeTombstone rt : handle.rangeTombstones()) {
+                    if (rt.sequenceNumber() <= maxSequence) {
+                        rangeTombstones.add(rt);
+                    }
+                }
+                RecordCursor rawCursor = handle.scan(fromKey, toKey);
+                cursors.add(new SequenceFilterRecordCursor(rawCursor, maxSequence));
             }
-            for (RangeTombstone rt : handle.rangeTombstones()) {
-                if (rt.sequenceNumber() <= maxSequence) {
-                    rangeTombstones.add(rt);
+
+            // In disk scan, tombstones are filtered out (retainTombstones = false)
+            return new DefaultMergedIterator(cursors, false, rangeTombstones);
+        } catch (Throwable t) {
+            for (RecordCursor cursor : cursors) {
+                try {
+                    cursor.close();
+                } catch (Throwable closeEx) {
+                    t.addSuppressed(closeEx);
                 }
             }
-            RecordCursor rawCursor = handle.scan(fromKey, toKey);
-            cursors.add(new SequenceFilterRecordCursor(rawCursor, maxSequence));
+            throw t;
         }
-
-        // In disk scan, tombstones are filtered out (retainTombstones = false)
-        return new DefaultMergedIterator(cursors, false, rangeTombstones);
     }
 
     private static final class SequenceFilterRecordCursor implements RecordCursor {

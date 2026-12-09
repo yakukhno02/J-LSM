@@ -4,9 +4,11 @@ import io.jlsm.sst.TableHandle;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Size-Tiered Compaction Strategy (STCS) planner that groups contiguous SSTables of comparable
@@ -125,26 +127,47 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
         }
 
         List<TableHandle> ordered = sortChronologically(liveTables);
+        List<TableHandle> compactableTables = new ArrayList<>();
+        for (TableHandle handle : ordered) {
+            if (handle.fileSize() < targetFileSizeBytes) {
+                compactableTables.add(handle);
+            }
+        }
+        if (compactableTables.size() < minTablesPerTier) {
+            return Optional.empty();
+        }
+
         List<TierBucket> buckets = buildContiguousSizeBuckets(ordered);
 
         TierBucket bestBucket = null;
+        List<TableHandle> bestSelected = null;
         int bestTierIndex = -1;
         for (int i = 0; i < buckets.size(); i++) {
             TierBucket bucket = buckets.get(i);
-            if (bucket.tables().size() >= minTablesPerTier) {
-                if (bestBucket == null || isHigherPriority(bucket, bestBucket)) {
-                    bestBucket = bucket;
+            List<TableHandle> bucketSmall = new ArrayList<>();
+            long smallBytes = 0L;
+            for (TableHandle table : bucket.tables()) {
+                if (table.fileSize() < targetFileSizeBytes) {
+                    bucketSmall.add(table);
+                    smallBytes += Math.max(1L, table.fileSize());
+                }
+            }
+            if (bucketSmall.size() >= minTablesPerTier) {
+                TierBucket smallCandidate = new TierBucket(bucket.startIndex(), bucketSmall, smallBytes);
+                if (bestBucket == null || isHigherPriority(smallCandidate, bestBucket)) {
+                    bestBucket = smallCandidate;
+                    bestSelected = bucketSmall;
                     bestTierIndex = i;
                 }
             }
         }
 
-        if (bestBucket != null) {
-            List<TableHandle> selected = bestBucket.tables();
+        if (bestSelected != null) {
+            List<TableHandle> selected = bestSelected;
             if (selected.size() > maxTablesPerTier) {
                 selected = selected.subList(0, maxTablesPerTier);
             }
-            boolean includesBase = (bestBucket.startIndex() == 0);
+            boolean includesBase = isBaseGenerationIncluded(selected, ordered);
             return Optional.of(new CompactionPlan(
                     selected,
                     targetFileSizeBytes,
@@ -153,16 +176,38 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
             ));
         }
 
-        // Fallback when total live tables exceed compaction trigger across heterogeneous tiers:
-        // compact the oldest contiguous prefix so table count stays bounded and tombstones can be purged.
-        int count = Math.min(maxTablesPerTier, ordered.size());
-        List<TableHandle> prefix = ordered.subList(0, count);
+        // Fallback when total compactable tables exceed threshold across heterogeneous tiers:
+        // compact the oldest contiguous prefix of compactable tables while evaluating base-generation safety
+        // against all live tables.
+        int count = Math.min(maxTablesPerTier, compactableTables.size());
+        List<TableHandle> prefix = compactableTables.subList(0, count);
+        boolean includesBase = isBaseGenerationIncluded(prefix, ordered);
         return Optional.of(new CompactionPlan(
                 prefix,
                 targetFileSizeBytes,
-                true,
+                includesBase,
                 0
         ));
+    }
+
+    private static boolean isBaseGenerationIncluded(List<TableHandle> selected, List<TableHandle> allSortedTables) {
+        if (allSortedTables.isEmpty() || selected.isEmpty()) {
+            return false;
+        }
+        Set<Long> selectedIds = new HashSet<>(selected.size() * 2);
+        long maxSelectedMaxSeq = Long.MIN_VALUE;
+        for (TableHandle handle : selected) {
+            selectedIds.add(handle.id());
+            if (handle.maxSequence() > maxSelectedMaxSeq) {
+                maxSelectedMaxSeq = handle.maxSequence();
+            }
+        }
+        for (TableHandle live : allSortedTables) {
+            if (!selectedIds.contains(live.id()) && live.minSequence() <= maxSelectedMaxSeq) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override

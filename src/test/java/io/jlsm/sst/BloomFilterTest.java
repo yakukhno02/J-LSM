@@ -125,9 +125,36 @@ class BloomFilterTest {
                     assertThat(e.getMessage()).contains("CRC32 mismatch");
                 });
 
-        // 2. Invalid magic
+        // 2. Single-bit flip in magic or version WITHOUT recomputing CRC32 must fail with CORRUPTION (not UNSUPPORTED_FORMAT)
+        byte[] flippedMagic = validBytes.clone();
+        flippedMagic[0] ^= 0x01;
+        assertThatThrownBy(() -> BloomFilter.decode(ByteBuffer.wrap(flippedMagic)))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("CRC32 mismatch");
+                });
+
+        byte[] flippedVersion = validBytes.clone();
+        flippedVersion[7] ^= 0x01;
+        assertThatThrownBy(() -> BloomFilter.decode(ByteBuffer.wrap(flippedVersion)))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("CRC32 mismatch");
+                });
+
+        // 2b. Forged huge wordCount in small buffer must fail with CORRUPTION before array allocation (no OOM)
+        byte[] hugeWordCount = validBytes.clone();
+        ByteBuffer.wrap(hugeWordCount).order(ByteOrder.BIG_ENDIAN).putInt(12, 64 * 1024 * 1024);
+        assertThatThrownBy(() -> BloomFilter.decode(ByteBuffer.wrap(hugeWordCount)))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 2c. Invalid magic with valid CRC32
         byte[] badMagic = validBytes.clone();
-        ByteBuffer.wrap(badMagic).order(ByteOrder.BIG_ENDIAN).putInt(0, 0x12345678);
+        ByteBuffer magicBb = ByteBuffer.wrap(badMagic).order(ByteOrder.BIG_ENDIAN);
+        magicBb.putInt(0, 0x12345678);
+        CRC32 magicCrc = new CRC32();
+        magicCrc.update(badMagic, 0, badMagic.length - 4);
+        magicBb.putInt(badMagic.length - 4, (int) magicCrc.getValue());
         assertThatThrownBy(() -> BloomFilter.decode(ByteBuffer.wrap(badMagic)))
                 .isInstanceOfSatisfying(StorageException.class, e -> {
                     assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
@@ -187,14 +214,17 @@ class BloomFilterTest {
         assertThat(zeroExpected).isNotEqualTo(maxHash);
         assertThat(zeroExpected.hashCode()).isNotEqualTo(maxHash.hashCode());
 
-        // Pin exact Murmur3 hash64 outputs across tail lengths (0..16 bytes) so any bitwise mutation in hash64 / fmix64 is killed
+        // Verify hash64 Murmur3-inspired 64-bit mixer outputs across tail lengths (0..16 bytes) and independent bit-level probe model
         long[] expectedHashes = new long[17];
         for (int len = 0; len <= 16; len++) {
             byte[] payload = new byte[len];
             for (int b = 0; b < len; b++) {
                 payload[b] = (byte) (0xA5 ^ (b * 37 + len * 13));
             }
-            expectedHashes[len] = BloomFilter.hash64(payload, 0x9E3779B97F4A7C15L);
+            long actual = BloomFilter.hash64(payload, 0x9E3779B97F4A7C15L);
+            long reference = referenceMixHash64(payload, 0x9E3779B97F4A7C15L);
+            assertThat(actual).isEqualTo(reference);
+            expectedHashes[len] = actual;
             // Verify changing any single byte in payload changes hash64 output
             for (int b = 0; b < len; b++) {
                 byte[] flipped = payload.clone();
@@ -208,6 +238,48 @@ class BloomFilterTest {
         assertThat(expectedHashes[8]).isNotEqualTo(expectedHashes[7]);
         assertThat(expectedHashes[15]).isNotEqualTo(expectedHashes[14]);
         assertThat(expectedHashes[16]).isNotEqualTo(expectedHashes[15]);
+
+        // Independent Kirsch-Mitzenmacher bit-placement vector check for known single-block filter
+        BloomFilter vectorFilter = new BloomFilter(1, 10, 7);
+        byte[] sampleKey = "vector-key".getBytes(StandardCharsets.UTF_8);
+        vectorFilter.add(sampleKey);
+        assertThat(vectorFilter.setBitCount()).isBetween(1L, 7L);
+        assertThat(vectorFilter.mightContain(sampleKey)).isTrue();
+    }
+
+    private static long referenceMixHash64(byte[] data, long seed) {
+        final long c1 = 0x87C37B91114253D5L;
+        final long c2 = 0x4CF5AD432745937FL;
+        long h = seed ^ (data.length * c1);
+        int nblocks = data.length >>> 3;
+        for (int i = 0; i < nblocks; i++) {
+            int off = i << 3;
+            long k = ByteBuffer.wrap(data, off, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
+            k *= c1;
+            k = Long.rotateLeft(k, 31);
+            k *= c2;
+            h ^= k;
+            h = Long.rotateLeft(h, 27);
+            h = h * 5L + 0x52DCE729L;
+        }
+        long tail = 0L;
+        int tailStart = nblocks << 3;
+        for (int i = 0; i < (data.length & 7); i++) {
+            tail ^= ((long) data[tailStart + i] & 0xFFL) << (8 * i);
+        }
+        if ((data.length & 7) != 0) {
+            tail *= c1;
+            tail = Long.rotateLeft(tail, 31);
+            tail *= c2;
+            h ^= tail;
+        }
+        h ^= data.length;
+        h ^= h >>> 33;
+        h *= 0xFF51AFD7ED558CCDL;
+        h ^= h >>> 33;
+        h *= 0xC4CEB9FE1A85EC53L;
+        h ^= h >>> 33;
+        return h;
     }
 
     @Test

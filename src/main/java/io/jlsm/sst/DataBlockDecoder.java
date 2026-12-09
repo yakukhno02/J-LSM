@@ -102,6 +102,10 @@ public final class DataBlockDecoder {
             throw new StorageException(ErrorCode.CORRUPTION,
                     "Invalid usedBytes in data block: " + usedBytes + " (must be between 8 and 4092)");
         }
+        if ((long) recordCount * 17L > usedBytes - DataBlockEncoder.BLOCK_HEADER_SIZE) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Record count (" + recordCount + ") exceeds data block payload bounds (" + usedBytes + ")");
+        }
 
         // 3. Parse records
         List<InternalRecord> records = new ArrayList<>(recordCount);
@@ -119,15 +123,19 @@ public final class DataBlockDecoder {
             byte flags = bb.get(pos + 16);
             pos += 17;
 
-            if (keyLen < 0 || valLen < 0) {
+            if (sequence < 0 || keyLen < 0 || valLen < 0) {
                 throw new StorageException(ErrorCode.CORRUPTION,
-                        "Negative keyLen or valLen at record index " + i);
+                        "Invalid negative sequence or length at record index " + i);
             }
 
             boolean hasValue = (flags == DataBlockEncoder.FLAG_PUT || flags == DataBlockEncoder.FLAG_RANGE_DELETE);
             if ((long) pos + keyLen + (hasValue ? valLen : 0) > usedBytes) {
                 throw new StorageException(ErrorCode.CORRUPTION,
                         "Record payload exceeds usedBytes boundary at record index " + i);
+            }
+            if (flags == DataBlockEncoder.FLAG_DELETE && valLen != 0) {
+                throw new StorageException(ErrorCode.CORRUPTION,
+                        "Non-zero valLen (" + valLen + ") for DELETE record at index " + i);
             }
 
             byte[] keyBytes = new byte[keyLen];
@@ -146,11 +154,22 @@ public final class DataBlockDecoder {
                 byte[] valBytes = new byte[valLen];
                 bb.get(valBytes);
                 pos += valLen;
-                records.add(new InternalRecord.RangeDelete(ByteKey.copyOf(keyBytes), ByteKey.copyOf(valBytes), sequence));
+                ByteKey fromKey = ByteKey.copyOf(keyBytes);
+                ByteKey toKey = ByteKey.copyOf(valBytes);
+                if (fromKey.compareTo(toKey) >= 0) {
+                    throw new StorageException(ErrorCode.CORRUPTION,
+                            "Invalid RANGE_DELETE bounds in data block at record index " + i);
+                }
+                records.add(new InternalRecord.RangeDelete(fromKey, toKey, sequence));
             } else {
                 throw new StorageException(ErrorCode.CORRUPTION,
                         String.format("Unknown record flags 0x%02X at record index %d", flags, i));
             }
+        }
+
+        if (pos != usedBytes) {
+            throw new StorageException(ErrorCode.CORRUPTION,
+                    "Data block usedBytes (" + usedBytes + ") does not match parsed payload end (" + pos + ")");
         }
 
         return records;

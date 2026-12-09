@@ -52,17 +52,32 @@ public record SparseIndex(List<BlockMeta> blocks) {
         Objects.requireNonNull(key, "key cannot be null");
         Objects.requireNonNull(blocks, "blocks cannot be null");
         int low = 0;
-        int high = blocks.size() - 1;
-        int candidate = -1;
-        while (low <= high) {
+        int high = blocks.size();
+        while (low < high) {
             int mid = (low + high) >>> 1;
             int cmp = ByteKey.copyOf(blocks.get(mid).firstKey()).compareTo(key);
-            if (cmp <= 0) {
-                candidate = mid;
+            if (cmp < 0) {
                 low = mid + 1;
             } else {
-                high = mid - 1;
+                high = mid;
             }
+        }
+        if (low < blocks.size() && ByteKey.copyOf(blocks.get(low).firstKey()).equals(key)) {
+            return low;
+        }
+        return low - 1;
+    }
+
+    /**
+     * Returns the first block index that can possibly contain records or range tombstones for {@code key}.
+     * If the first block with {@code firstKey >= key} has {@code firstKey == key}, steps back one block so
+     * earlier records of the same key (such as a {@code RangeDelete} preceding {@code Put} across a 4KB block
+     * boundary) are never skipped.
+     */
+    public static int findFirstPossibleBlockIndex(ByteKey key, List<BlockMeta> blocks) {
+        int candidate = findCandidateBlockIndex(key, blocks);
+        if (candidate > 0 && ByteKey.copyOf(blocks.get(candidate).firstKey()).equals(key)) {
+            return candidate - 1;
         }
         return candidate;
     }
@@ -115,53 +130,42 @@ public record SparseIndex(List<BlockMeta> blocks) {
         buffer.order(ByteOrder.BIG_ENDIAN);
 
         int startPos = buffer.position();
-        if (buffer.remaining() < 8) { // at least blockCount (4) + CRC32 (4)
+        int limit = buffer.limit();
+        int remaining = buffer.remaining();
+        if (remaining < 8) { // at least blockCount (4) + CRC32 (4)
             throw new StorageException(ErrorCode.CORRUPTION,
-                    "Insufficient bytes for sparse index: " + buffer.remaining());
+                    "Insufficient bytes for sparse index: " + remaining);
         }
 
-        int blockCount = buffer.getInt();
-        if (blockCount < 0) {
+        int blockCount = buffer.getInt(startPos);
+        if (blockCount < 0 || (long) blockCount * 16L > remaining - 8L) {
             throw new StorageException(ErrorCode.CORRUPTION,
-                    "Negative block count in sparse index: " + blockCount);
+                    "Invalid block count in sparse index: " + blockCount);
         }
 
-        List<BlockMeta> blocks = new ArrayList<>(blockCount);
+        // Dry-scan entry boundaries without allocating collections or key arrays before verifying CRC32.
+        int scanPos = startPos + 4;
         for (int i = 0; i < blockCount; i++) {
-            if (buffer.remaining() < 16) { // blockOffset (8) + blockSize (4) + firstKeyLen (4)
+            if ((long) scanPos + 16L > limit - 4L) {
                 throw new StorageException(ErrorCode.CORRUPTION,
                         "Truncated block metadata entry in sparse index at block " + i);
             }
-            long blockOffset = buffer.getLong();
-            int blockSize = buffer.getInt();
-            int firstKeyLen = buffer.getInt();
-
-            if (firstKeyLen < 0 || buffer.remaining() < firstKeyLen + 4) {
+            int firstKeyLen = buffer.getInt(scanPos + 12);
+            if (firstKeyLen < 0 || (long) scanPos + 16L + firstKeyLen > limit - 4L) {
                 throw new StorageException(ErrorCode.CORRUPTION,
                         "Invalid key length or truncated first key in sparse index at block " + i);
             }
-
-            byte[] firstKey = new byte[firstKeyLen];
-            buffer.get(firstKey);
-            blocks.add(new BlockMeta(blockOffset, blockSize, firstKey));
+            scanPos += 16 + firstKeyLen;
         }
 
-        if (buffer.remaining() < 4) {
+        int payloadEndPos = scanPos;
+        if (payloadEndPos + 4 > limit) {
             throw new StorageException(ErrorCode.CORRUPTION, "Missing indexCRC32 in sparse index");
         }
 
-        int payloadEndPos = buffer.position();
-        int expectedCrc = buffer.getInt();
-        int payloadLen = payloadEndPos - startPos;
-
-        byte[] payloadBytes = new byte[payloadLen];
-        int currentPos = buffer.position();
-        buffer.position(startPos);
-        buffer.get(payloadBytes);
-        buffer.position(currentPos);
-
+        int expectedCrc = buffer.getInt(payloadEndPos);
         CRC32 crc32 = new CRC32();
-        crc32.update(payloadBytes);
+        crc32.update(buffer.slice(startPos, payloadEndPos - startPos));
         int actualCrc = (int) crc32.getValue();
 
         if (actualCrc != expectedCrc) {
@@ -169,6 +173,22 @@ public record SparseIndex(List<BlockMeta> blocks) {
                     String.format("Sparse index CRC32 mismatch: expected 0x%08X, actual 0x%08X",
                             expectedCrc, actualCrc));
         }
+
+        buffer.getInt(); // blockCount
+        List<BlockMeta> blocks = new ArrayList<>(blockCount);
+        for (int i = 0; i < blockCount; i++) {
+            long blockOffset = buffer.getLong();
+            int blockSize = buffer.getInt();
+            int firstKeyLen = buffer.getInt();
+            if (blockOffset < 0 || blockSize <= 0) {
+                throw new StorageException(ErrorCode.CORRUPTION,
+                        "Invalid block metadata bounds in sparse index at block " + i);
+            }
+            byte[] firstKey = new byte[firstKeyLen];
+            buffer.get(firstKey);
+            blocks.add(new BlockMeta(blockOffset, blockSize, firstKey));
+        }
+        buffer.getInt(); // expectedCrc (already validated)
 
         return new SparseIndex(blocks);
     }
