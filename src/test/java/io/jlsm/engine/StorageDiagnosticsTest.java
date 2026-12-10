@@ -84,7 +84,12 @@ class StorageDiagnosticsTest {
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         StorageDiagnostics.printReport(report, new PrintStream(baos));
-        assertThat(baos.toString(StandardCharsets.UTF_8)).contains("J-LSM STORAGE DIAGNOSTICS REPORT");
+        assertThat(report.warnings()).noneMatch(w -> w.contains("Torn trailing frame"));
+        String printed = baos.toString(StandardCharsets.UTF_8);
+        assertThat(printed)
+                .contains("=================================================================================")
+                .contains("J-LSM STORAGE DIAGNOSTICS REPORT")
+                .contains(report.toFormattedSummary());
     }
 
     @Test
@@ -346,5 +351,34 @@ class StorageDiagnosticsTest {
         public LockHandle acquireLock(Path lockFile) throws IOException {
             return delegate.acquireLock(lockFile);
         }
+    }
+
+    @Test
+    @DisplayName("analyzeDiskSpace accurately aggregates SSTables, WALs, manifests, temp files, and ignores subdirectories")
+    void testAnalyzeDiskSpaceWithSstablesAndDetails(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions opts = DatabaseOptions.defaults()
+                .withDurabilityMode(io.jlsm.api.DurabilityMode.BUFFERED)
+                .withMemtableBytes(4096L);
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, opts)) {
+            for (int i = 0; i < 60; i++) {
+                engine.put(bytes("dk-" + i), new byte[128]);
+            }
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+        }
+        Files.createDirectories(tempDir.resolve("ignored-subdir"));
+        Files.write(tempDir.resolve("MANIFEST.extra"), new byte[10]);
+        Files.write(tempDir.resolve("other.txt"), new byte[15]);
+        Files.write(tempDir.resolve("temp1.tmp"), new byte[20]);
+
+        StorageDiagnostics.DiskSpaceBreakdown ds = StorageDiagnostics.analyzeDiskSpace(tempDir);
+        assertThat(ds.sstableCount()).isGreaterThanOrEqualTo(1);
+        assertThat(ds.sstableBytes()).isGreaterThan(0L);
+        assertThat(ds.walCount()).isGreaterThanOrEqualTo(1);
+        assertThat(ds.walBytes()).isGreaterThan(0L);
+        assertThat(ds.manifestBytes()).isGreaterThanOrEqualTo(Files.size(tempDir.resolve("MANIFEST")) + 10L);
+        assertThat(ds.tempFileCount()).isEqualTo(1);
+        assertThat(ds.tempBytes()).isEqualTo(20L);
+        assertThat(ds.totalBytes()).isGreaterThanOrEqualTo(ds.sstableBytes() + ds.walBytes() + ds.manifestBytes() + ds.tempBytes() + 15L);
     }
 }

@@ -965,7 +965,6 @@ public final class DefaultStorageEngine implements KVDatabase {
                     plan.targetFileSizeBytes()
             );
         } catch (Throwable t) {
-            abortCompaction(List.of(), List.of(), planned.pinnedInputs());
             throw failMaintenance("compaction", false, t);
         }
 
@@ -975,7 +974,7 @@ public final class DefaultStorageEngine implements KVDatabase {
             try {
                 newTableHandles.add(DefaultTableHandle.open(storageIO, newSstPath, meta));
             } catch (Throwable t) {
-                abortCompaction(newTableHandles, compactedMetas, planned.pinnedInputs());
+                abortCompaction(newTableHandles, compactedMetas, List.of());
                 throw failMaintenance("compaction", false, t);
             }
         }

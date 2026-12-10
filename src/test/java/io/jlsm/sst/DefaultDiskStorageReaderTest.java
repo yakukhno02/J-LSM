@@ -1,8 +1,11 @@
 package io.jlsm.sst;
 
+import io.jlsm.api.ErrorCode;
+import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
@@ -17,8 +20,11 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DefaultDiskStorageReaderTest {
 
@@ -87,14 +93,14 @@ class DefaultDiskStorageReaderTest {
 
         // Exact sequence boundaries across multiple tables & range tombstones
         DefaultDiskStorageReader reader = new DefaultDiskStorageReader();
-        io.jlsm.internal.io.StandardStorageIO io = new io.jlsm.internal.io.StandardStorageIO();
+        StandardStorageIO io = new StandardStorageIO();
         DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, io);
 
-        io.jlsm.manifest.TableMeta mOld = flusher.build(901L, new ListCursor(List.of(
+        TableMeta mOld = flusher.build(901L, new ListCursor(List.of(
                 put("k1", "old-v", 10L),
                 put("k2", "old-k2", 12L)
         )));
-        io.jlsm.manifest.TableMeta mNew = flusher.build(902L, new ListCursor(List.of(
+        TableMeta mNew = flusher.build(902L, new ListCursor(List.of(
                 InternalRecord.rangeDelete(key("k0"), key("k3"), 15L),
                 put("k1", "new-v", 20L)
         )));
@@ -104,8 +110,6 @@ class DefaultDiskStorageReaderTest {
             List<TableHandle> tables = List.of(hOld, hNew);
             // minSequence == 15 on hNew -> maxSeq=14 skips hNew completely; maxSeq=15 includes range delete!
             assertThat(reader.search(tables, key("k1"), 14L)).contains(put("k1", "old-v", 10L));
-            // At maxSeq=19, hNew's k1@20 is filtered, rangeDelete@15 covers k1@10 -> k1 is tombstone/empty?
-            // Wait: k1@10 < rt@15 so range delete covers k1@10! Check search returns empty when shadowed by rt@15:
             assertThat(reader.search(tables, key("k1"), 15L))
                     .isPresent()
                     .hasValueSatisfying(rec -> assertThat(rec.isTombstone()).isTrue());
@@ -123,12 +127,116 @@ class DefaultDiskStorageReaderTest {
                 assertThat(c14.current().key()).isEqualTo(key("k2"));
                 assertThat(c14.advance()).isFalse();
             }
+            // At maxSeq=15: rt@15 shadows k1@10 and k2@12; k1@20 is excluded -> empty
+            try (RecordCursor c15 = reader.scanDisk(tables, null, null, 15L)) {
+                assertThat(c15.advance()).isFalse();
+            }
             try (RecordCursor c20 = reader.scanDisk(tables, null, null, 20L)) {
                 assertThat(c20.advance()).isTrue();
                 assertThat(c20.current()).isEqualTo(put("k1", "new-v", 20L));
                 assertThat(c20.advance()).isFalse();
             }
         }
+    }
+
+    @Test
+    @DisplayName("Point search sorts by maxSequence descending, honors bloom/sequence pruning, and resolves point vs range conflicts")
+    void testSearchPruningOrderingAndConflictResolution() throws Exception {
+        // Older table with maxSequence == 20 passed BEFORE newer table with maxSequence == 30
+        AtomicInteger olderGets = new AtomicInteger();
+        AtomicInteger olderRtCalls = new AtomicInteger();
+        AtomicInteger skippedBloomGets = new AtomicInteger();
+
+        TableHandle newerHighMax = stubHandle(2L, 10L, 30L, true,
+                Optional.of(put("k", "v20", 20L)),
+                List.of());
+        TableHandle olderEqualBestMax = new StubTableHandle(1L, 1L, 20L, true,
+                Optional.of(put("k", "v19", 19L)), List.of()) {
+            @Override
+            public boolean mightContain(ByteKey k) {
+                olderGets.incrementAndGet();
+                return super.mightContain(k);
+            }
+
+            @Override
+            public List<RangeTombstone> rangeTombstones() {
+                olderRtCalls.incrementAndGet();
+                return List.of(new RangeTombstone(key("a"), key("z"), 20L));
+            }
+        };
+        // Once newerHighMax sets best.sequence()==20, olderEqualBestMax (maxSeq==20) must be skipped completely
+        Optional<InternalRecord> res = reader.search(List.of(olderEqualBestMax, newerHighMax), key("k"));
+        assertThat(res).contains(put("k", "v20", 20L));
+        assertThat(olderGets.get()).isZero();
+        assertThat(olderRtCalls.get()).isZero();
+
+        // Bloom filter negative skips TableHandle.get(), but still checks range tombstones
+        TableHandle bloomFalseWithRt = new StubTableHandle(3L, 1L, 50L, false,
+                Optional.of(put("k", "should-not-read", 50L)),
+                List.of(new RangeTombstone(key("a"), key("z"), 25L))) {
+            @Override
+            public Optional<InternalRecord> get(ByteKey k) {
+                skippedBloomGets.incrementAndGet();
+                return super.get(k);
+            }
+        };
+        Optional<InternalRecord> rtRes = reader.search(List.of(bloomFalseWithRt), key("k"));
+        assertThat(skippedBloomGets.get()).isZero();
+        assertThat(rtRes).isPresent();
+        assertThat(rtRes.get().isTombstone()).isTrue();
+        assertThat(rtRes.get().sequence()).isEqualTo(25L);
+
+        // Older point record & older range tombstone in a high-maxSequence table do NOT overwrite higher best
+        TableHandle best20 = stubHandle(4L, 20L, 20L, true, Optional.of(put("k", "winner", 20L)), List.of());
+        TableHandle staleInsideHighMax = stubHandle(5L, 5L, 40L, true,
+                Optional.of(put("k", "stale", 10L)),
+                List.of(new RangeTombstone(key("a"), key("z"), 12L), new RangeTombstone(key("x"), key("z"), 39L)));
+        assertThat(reader.search(List.of(best20, staleInsideHighMax), key("k")))
+                .contains(put("k", "winner", 20L));
+
+        // Inverted scan range [z, a) returns empty WITHOUT invoking handle.scan
+        TableHandle failScanIfCalled = new StubTableHandle(6L, 1L, 10L, true, Optional.empty(), List.of()) {
+            @Override
+            public RecordCursor scan(ByteKey fromKey, ByteKey toKey) {
+                throw new AssertionError("scan must not be called for inverted range");
+            }
+        };
+        try (RecordCursor emptyInv = reader.scanDisk(List.of(failScanIfCalled), key("z"), key("a"))) {
+            assertThat(emptyInv.advance()).isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("scanDisk closes already opened cursors and preserves suppressed exception if a later scan fails")
+    void testScanDiskClosesOpenedCursorsOnFailure() {
+        AtomicBoolean firstClosed = new AtomicBoolean(false);
+        TableHandle firstOk = new StubTableHandle(1L, 1L, 10L, true, Optional.empty(), List.of()) {
+            @Override
+            public RecordCursor scan(ByteKey fromKey, ByteKey toKey) {
+                return new RecordCursor() {
+                    @Override public boolean advance() { return false; }
+                    @Override public InternalRecord current() { throw new IllegalStateException(); }
+                    @Override public void close() throws StorageException {
+                        firstClosed.set(true);
+                        throw new StorageException(ErrorCode.IO, "close-boom");
+                    }
+                };
+            }
+        };
+        TableHandle secondBoom = new StubTableHandle(2L, 11L, 20L, true, Optional.empty(), List.of()) {
+            @Override
+            public RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException {
+                throw new StorageException(ErrorCode.CORRUPTION, "scan-boom");
+            }
+        };
+
+        assertThatThrownBy(() -> reader.scanDisk(List.of(firstOk, secondBoom), null, null))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(firstClosed).isTrue();
+                    assertThat(e.getSuppressed()).hasSize(1);
+                    assertThat(e.getSuppressed()[0]).hasMessageContaining("close-boom");
+                });
     }
 
     @Test
@@ -227,11 +335,6 @@ class DefaultDiskStorageReaderTest {
 
             List<TableHandle> tables = List.of(h1, h2, h3);
 
-            // Scan full disk range:
-            // "a" was deleted @ 30 -> filtered out!
-            // "b" is live @ 20
-            // "c" is live @ 20 (version 20 wins over 10)
-            // "d" is live @ 10
             try (RecordCursor cursor = reader.scanDisk(tables, null, null)) {
                 List<InternalRecord> records = new ArrayList<>();
                 while (cursor.advance()) {
@@ -330,7 +433,7 @@ class DefaultDiskStorageReaderTest {
             // 5. Inverted range fromKey > toKey returns EmptyRecordCursor
             try (RecordCursor emptyRange = reader.scanDisk(tables, key("z"), key("a"))) {
                 assertThat(emptyRange.advance()).isFalse();
-                org.assertj.core.api.Assertions.assertThatThrownBy(emptyRange::current)
+                assertThatThrownBy(emptyRange::current)
                         .isInstanceOf(IllegalStateException.class);
             }
         }
@@ -355,6 +458,47 @@ class DefaultDiskStorageReaderTest {
             assertThat(reader.search(List.of(cold), key("definitely-absent-key"))).isEmpty();
             assertThat(faultIo.readCallCount()).isZero();
         }
+    }
+
+    private static TableHandle stubHandle(
+            long id, long minSeq, long maxSeq, boolean mightContain,
+            Optional<InternalRecord> getResult, List<RangeTombstone> rts) {
+        return new StubTableHandle(id, minSeq, maxSeq, mightContain, getResult, rts);
+    }
+
+    private static class StubTableHandle implements TableHandle {
+        private final long id;
+        private final long minSeq;
+        private final long maxSeq;
+        private final boolean mightContain;
+        private final Optional<InternalRecord> getResult;
+        private final List<RangeTombstone> rts;
+
+        StubTableHandle(long id, long minSeq, long maxSeq, boolean mightContain,
+                        Optional<InternalRecord> getResult, List<RangeTombstone> rts) {
+            this.id = id;
+            this.minSeq = minSeq;
+            this.maxSeq = maxSeq;
+            this.mightContain = mightContain;
+            this.getResult = getResult;
+            this.rts = rts;
+        }
+
+        @Override public long id() { return id; }
+        @Override public long minSequence() { return minSeq; }
+        @Override public long maxSequence() { return maxSeq; }
+        @Override public long recordCount() { return 1; }
+        @Override public long fileSize() { return 4096; }
+        @Override public void pin() {}
+        @Override public void unpin() {}
+        @Override public boolean isClosed() { return false; }
+        @Override public boolean mightContain(ByteKey key) { return mightContain; }
+        @Override public Optional<InternalRecord> get(ByteKey key) { return getResult; }
+        @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException {
+            return new ListCursor(List.of());
+        }
+        @Override public List<RangeTombstone> rangeTombstones() { return rts; }
+        @Override public void close() {}
     }
 
     private static final class ListCursor implements RecordCursor {

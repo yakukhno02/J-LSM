@@ -161,7 +161,7 @@ class DataBlockDecoderTest {
     }
 
     @Test
-    @DisplayName("Fails with CORRUPTION on truncated block buffer")
+    @DisplayName("Fails with CORRUPTION on truncated or non-4096 block buffers")
     void testDecodeTruncatedBuffer() {
         ByteBuffer buf = ByteBuffer.allocate(100);
         assertThatThrownBy(() -> DataBlockDecoder.decode(buf))
@@ -169,7 +169,19 @@ class DataBlockDecoderTest {
                     assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
                     assertThat(e.getMessage()).contains("Insufficient bytes");
                 });
+
+        assertThatThrownBy(() -> DataBlockDecoder.decode(new byte[DataBlockEncoder.BLOCK_SIZE - 1]))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("Invalid data block length");
+                });
+        assertThatThrownBy(() -> DataBlockDecoder.decode(new byte[DataBlockEncoder.BLOCK_SIZE + 1]))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("Invalid data block length");
+                });
     }
+
     @Test
     @DisplayName("DataBlockDecoder successfully decodes RANGE_DELETE records")
     void testDecodeRangeDelete() throws Exception {
@@ -188,16 +200,28 @@ class DataBlockDecoderTest {
 
     @Test
     @DisplayName("Validates recordCount OOM guard, exact usedBytes boundary, sequence sign, DELETE valLen, and RANGE_DELETE bounds")
-    void testExactCorruptionBoundaries() {
+    void testExactCorruptionBoundaries() throws Exception {
         DataBlockEncoder encoder = new DataBlockEncoder();
-        encoder.append(5L, RecordKind.PUT, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8));
+        encoder.append(0L, RecordKind.PUT, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8));
         byte[] valid = encoder.finishBlock().blockBytes();
+        assertThat(DataBlockDecoder.decode(valid).getFirst().sequence()).isZero();
 
-        // 1. Huge recordCount with valid CRC must fail with CORRUPTION before ArrayList OOM
+        // 1. Huge recordCount & just-over usedBytes recordCount guard (2 records need >= 34 bytes; usedBytes=41 permits 2, usedBytes=40 rejects 2)
         byte[] hugeCount = valid.clone();
         recomputeBlockCrc(hugeCount, bb -> bb.putInt(0, Integer.MAX_VALUE));
         assertThatThrownBy(() -> DataBlockDecoder.decode(hugeCount))
                 .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        byte[] tightCountOverflow = valid.clone();
+        recomputeBlockCrc(tightCountOverflow, bb -> {
+            bb.putInt(0, 2);
+            bb.putInt(4, 41); // 2 * 17 = 34 > 41 - 8 = 33
+        });
+        assertThatThrownBy(() -> DataBlockDecoder.decode(tightCountOverflow))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("exceeds data block payload bounds");
+                });
 
         // 2. Mismatched usedBytes (larger than actual parsed end) -> CORRUPTION
         byte[] badUsed = valid.clone();
@@ -211,24 +235,46 @@ class DataBlockDecoderTest {
         assertThatThrownBy(() -> DataBlockDecoder.decode(negSeq))
                 .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
 
-        // 4. DELETE with non-zero valLen -> CORRUPTION
+        // 4. DELETE with non-zero valLen at exact usedBytes == pos + keyLen (25 + 1 = 26):
+        // passes bounds check only because DELETE ignores valLen, then hits explicit valLen != 0 guard
         DataBlockEncoder delEnc = new DataBlockEncoder();
         delEnc.append(1L, RecordKind.DELETE, "k".getBytes(StandardCharsets.UTF_8), null);
         byte[] badDel = delEnc.finishBlock().blockBytes();
-        recomputeBlockCrc(badDel, bb -> {
-            bb.putInt(4, 29); // usedBytes + 3 so bounds don't fail first
-            bb.putInt(20, 3); // valLen = 3 for DELETE
-        });
+        recomputeBlockCrc(badDel, bb -> bb.putInt(20, 3)); // usedBytes remains 26
         assertThatThrownBy(() -> DataBlockDecoder.decode(badDel))
-                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("Non-zero valLen");
+                });
 
-        // 5. RANGE_DELETE with inverted bounds (fromKey >= toKey) -> CORRUPTION
+        // 5. RANGE_DELETE with inverted bounds (fromKey >= toKey) and exact boundary payload overflow
         DataBlockEncoder rdEnc = new DataBlockEncoder();
         rdEnc.append(1L, RecordKind.RANGE_DELETE, "a".getBytes(StandardCharsets.UTF_8), "z".getBytes(StandardCharsets.UTF_8));
         byte[] badRange = rdEnc.finishBlock().blockBytes();
         recomputeBlockCrc(badRange, bb -> bb.put(25, (byte) 'z')); // fromKey becomes "z" >= toKey "z"
         assertThatThrownBy(() -> DataBlockDecoder.decode(badRange))
                 .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // RANGE_DELETE with valLen bumped by +1 exceeding usedBytes
+        byte[] rdOverflow = rdEnc.finishBlock().blockBytes();
+        recomputeBlockCrc(rdOverflow, bb -> bb.putInt(20, 2)); // pos(25) + key(1) + val(2) = 28 > usedBytes(27)
+        assertThatThrownBy(() -> DataBlockDecoder.decode(rdOverflow))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("exceeds usedBytes boundary");
+                });
+
+        // Record header truncated at index 1 when recordCount=2 and usedBytes=42 (header(8) + rec0(19) + 17 = 44 > 42)
+        byte[] twoRecTrunc = valid.clone();
+        recomputeBlockCrc(twoRecTrunc, bb -> {
+            bb.putInt(0, 2);
+            bb.putInt(4, 42); // passes 2 * 17 = 34 <= 42 - 8 = 34! Fails in loop at i=1: pos(27)+17=44 > 42
+        });
+        assertThatThrownBy(() -> DataBlockDecoder.decode(twoRecTrunc))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
+                    assertThat(e.getMessage()).contains("Truncated record header");
+                });
     }
 
     private static void recomputeBlockCrc(byte[] block, java.util.function.Consumer<ByteBuffer> mutator) {
@@ -237,5 +283,76 @@ class DataBlockDecoderTest {
         java.util.zip.CRC32 crc = new java.util.zip.CRC32();
         crc.update(block, 0, DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT);
         bb.putInt(DataBlockEncoder.BLOCK_DATA_PAYLOAD_LIMIT, (int) crc.getValue());
+    }
+
+    @Test
+    @DisplayName("Boundary conditions: zero-record block (usedBytes=8), max-packed block (usedBytes=4092), and exact length overflows")
+    void testExactDataBlockBoundsAndZeroRecordEmptyBlock() throws Exception {
+        // 1. Valid empty block: recordCount=0, usedBytes=8
+        byte[] emptyBlock = new byte[DataBlockEncoder.BLOCK_SIZE];
+        recomputeBlockCrc(emptyBlock, bb -> {
+            bb.putInt(0, 0);
+            bb.putInt(4, DataBlockEncoder.BLOCK_HEADER_SIZE);
+        });
+        assertThat(DataBlockDecoder.decode(emptyBlock)).isEmpty();
+
+        // 2. recordCount == -1 -> CORRUPTION
+        byte[] negCount = emptyBlock.clone();
+        recomputeBlockCrc(negCount, bb -> bb.putInt(0, -1));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(negCount))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 3. usedBytes == 7 (< 8) -> CORRUPTION; usedBytes == 4093 (> 4092) -> CORRUPTION
+        byte[] used7 = emptyBlock.clone();
+        recomputeBlockCrc(used7, bb -> bb.putInt(4, 7));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(used7))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        byte[] used4093 = emptyBlock.clone();
+        recomputeBlockCrc(used4093, bb -> bb.putInt(4, 4093));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(used4093))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 4. Max-packed block (usedBytes == 4092): 2 records (17+4+2000 = 2021) + (17+4+2042 = 2063) = 4084 payload + 8 header = 4092
+        byte[] k1 = "k001".getBytes(StandardCharsets.UTF_8);
+        byte[] v1 = new byte[2000];
+        Arrays.fill(v1, (byte) 'M');
+        byte[] k2 = "k002".getBytes(StandardCharsets.UTF_8);
+        byte[] v2 = new byte[2042];
+        Arrays.fill(v2, (byte) 'N');
+        DataBlockEncoder maxEnc = new DataBlockEncoder();
+        maxEnc.append(1L, RecordKind.PUT, k1, v1);
+        maxEnc.append(2L, RecordKind.PUT, k2, v2);
+        byte[] maxBlock = maxEnc.finishBlock().blockBytes();
+        assertThat(ByteBuffer.wrap(maxBlock).getInt(4)).isEqualTo(4092);
+        List<InternalRecord> decodedMax = DataBlockDecoder.decode(maxBlock);
+        assertThat(decodedMax).hasSize(2);
+        assertThat(decodedMax.getFirst().value()).hasSize(2000);
+        assertThat(decodedMax.get(1).value()).hasSize(2042);
+
+        // 5. Payload length +1 over usedBytes (4093 > 4092) and negative keyLen/valLen -> CORRUPTION
+        byte[] badValLen = maxBlock.clone();
+        recomputeBlockCrc(badValLen, bb -> bb.putInt(20, 2001)); // pushes total decoded bytes to 4093 > usedBytes(4092)
+        assertThatThrownBy(() -> DataBlockDecoder.decode(badValLen))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        byte[] negKeyLen = maxBlock.clone();
+        recomputeBlockCrc(negKeyLen, bb -> bb.putInt(16, -1));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(negKeyLen))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        byte[] negValLen = maxBlock.clone();
+        recomputeBlockCrc(negValLen, bb -> bb.putInt(20, -1));
+        assertThatThrownBy(() -> DataBlockDecoder.decode(negValLen))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // 6. Truncated record header boundary: recordCount=1, usedBytes=24 (1*17 > 24-8)
+        byte[] truncHdr = emptyBlock.clone();
+        recomputeBlockCrc(truncHdr, bb -> {
+            bb.putInt(0, 1);
+            bb.putInt(4, 24);
+        });
+        assertThatThrownBy(() -> DataBlockDecoder.decode(truncHdr))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
     }
 }

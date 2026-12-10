@@ -170,6 +170,18 @@ class DefaultMemTableTest {
         assertThat(memTable.byteSize()).isEqualTo(46L);
         assertThat(memTable.recomputeByteSize()).isEqualTo(46L);
 
+        // Overwrite a tombstone when snapshot seq covers it (Sabotage 27): tombstone MUST move into historyMap
+        InternalRecord tomb5 = deleteRecord("key1", 5L);
+        memTable.insert(k, tomb5, Long.MIN_VALUE);
+        assertThat(memTable.byteSize()).isEqualTo(36L);
+        InternalRecord rec6 = InternalRecord.of(k, v4, RecordKind.PUT, 6L);
+        long delta6 = memTable.insert(k, rec6, 5L);
+        assertThat(delta6).isEqualTo(46L);
+        assertThat(memTable.byteSize()).isEqualTo(36L + 46L);
+        assertThat(memTable.recomputeByteSize()).isEqualTo(82L);
+        assertThat(memTable.get(k, 5L)).contains(tomb5);
+        assertThat(memTable.get(k, 6L)).contains(rec6);
+
         // Clear resets everything
         memTable.clear();
         assertThat(memTable.isEmpty()).isTrue();
@@ -317,7 +329,7 @@ class DefaultMemTableTest {
     }
 
     @Test
-    @DisplayName("Historical get and scan with maxSequence isolation in MemTable")
+    @DisplayName("Historical get and scan with maxSequence isolation and RangeDelete sorting boundaries in MemTable")
     void testHistoricalGetAndScan() throws StorageException {
         DefaultMemTable memTable = new DefaultMemTable();
         ByteKey kA = key("keyA");
@@ -376,27 +388,119 @@ class DefaultMemTableTest {
         }
         assertThat(scan35).containsExactly("keyA=v2", "keyB=tombstone", "keyC=v1");
 
-        // Same-key Put + RangeDelete ordering, empty slice [k, k), and direct equal seq tie in streaming cursor
+        // Same-key Put + RangeDelete ordering, empty slice [k, k), and RangeDelete sorting / boundary skips
         DefaultMemTable mtRange = new DefaultMemTable();
-        mtRange.insert(key("a"), putRecord("a", "va", 10L));
-        mtRange.deleteRange(key("a"), key("z"), 5L);
+        assertThat(mtRange.isEmpty()).isTrue();
         mtRange.deleteRange(key("m"), key("z"), 20L);
+        assertThat(mtRange.isEmpty()).isFalse(); // only range tombstones present -> not empty
+        mtRange.deleteRange(key("a"), key("c"), 5L);
+        mtRange.deleteRange(key("a"), key("z"), 8L);
+        mtRange.deleteRange(key("x"), key("z"), 30L);
+        mtRange.insert(key("a"), putRecord("a", "va", 10L));
         mtRange.insert(key("m"), putRecord("m", "vm", 12L));
+
+        assertThat(mtRange.get(key("b"), 8L)).isPresent().hasValueSatisfying(r -> assertThat(r.sequence()).isEqualTo(8L));
+        assertThat(mtRange.get(key("b"), 7L)).isPresent().hasValueSatisfying(r -> assertThat(r.sequence()).isEqualTo(5L));
 
         try (RecordCursor emptySlice = mtRange.scan(key("a"), key("a"))) {
             assertThat(emptySlice.advance()).isFalse();
         }
+        // Bounded scan [c, x) must exclude ["a".."c") (toKey == fromKey) and ["x".."z") (fromKey == toKey)
+        List<InternalRecord> sliceCX = new ArrayList<>();
+        try (RecordCursor sc = mtRange.scan(key("c"), key("x"))) {
+            while (sc.advance()) {
+                sliceCX.add(sc.current());
+            }
+        }
+        assertThat(sliceCX).containsExactly(
+                new InternalRecord.RangeDelete(key("a"), key("z"), 8L),
+                deleteRecord("m", 20L),
+                new InternalRecord.RangeDelete(key("m"), key("z"), 20L)
+        );
+
+        // Full scan returns ["a"@10, "a".."z"@8, "a".."c"@5, "m".."z"@20, "m"@20, "x".."z"@30] in exact sorted order
         List<InternalRecord> streamed = new ArrayList<>();
         try (RecordCursor sc = mtRange.scan(null, null)) {
             while (sc.advance()) {
                 streamed.add(sc.current());
             }
         }
-        // "a" has Put@10 then RangeDelete@5; "m" is covered by RangeDelete@20 (so RangeDelete@20 precedes tombstoned "m"@20)
-        assertThat(streamed.get(0)).isEqualTo(putRecord("a", "va", 10L));
-        assertThat(streamed.get(1).kind()).isEqualTo(RecordKind.RANGE_DELETE);
-        assertThat(streamed.get(1).sequence()).isEqualTo(5L);
-        assertThat(streamed.get(2).key()).isEqualTo(key("m"));
-        assertThat(streamed.get(2).sequence()).isEqualTo(20L);
+        assertThat(streamed).containsExactly(
+                putRecord("a", "va", 10L),
+                new InternalRecord.RangeDelete(key("a"), key("z"), 8L),
+                new InternalRecord.RangeDelete(key("a"), key("c"), 5L),
+                deleteRecord("m", 20L),
+                new InternalRecord.RangeDelete(key("m"), key("z"), 20L),
+                new InternalRecord.RangeDelete(key("x"), key("z"), 30L)
+        );
+    }
+
+    @Test
+    @DisplayName("Point-vs-RangeDelete conflict boundaries, scan maxSequence edge, and multi-key history pruning boundaries")
+    void testPointRangeConflictAndHistoryPruningBoundaries() throws StorageException {
+        DefaultMemTable mt = new DefaultMemTable();
+        // Empty historyMap returns 0
+        assertThat(mt.pruneHistory(new long[]{10L})).isZero();
+
+        // Populate k1 with versions 5, 10, 15, 20 and k2 with versions 4, 12 (live 25)
+        mt.insert(key("k1"), putRecord("k1", "v5", 5L));
+        mt.insert(key("k1"), putRecord("k1", "v10", 10L));
+        mt.insert(key("k1"), putRecord("k1", "v15", 15L));
+        mt.insert(key("k1"), putRecord("k1", "v20", 20L));
+        mt.insert(key("k2"), putRecord("k2", "w4", 4L));
+        mt.insert(key("k2"), putRecord("k2", "w12", 12L));
+        mt.insert(key("k2"), putRecord("k2", "w25", 25L));
+        // k3 only has live version at seq 30 (nothing in historyMap)
+        mt.insert(key("k3"), putRecord("k3", "u30", 30L));
+
+        // Open snapshot at 10 only:
+        // - For k1: @15 (newer=20) has min=15 > 10 -> idx == sortedSeqs.length (must NOT throw / must prune @15)
+        //           @10 (newer=15) -> 10 <= 10 < 15 -> retained
+        //           @5 (newer=10) -> 10 < 10 is false -> pruned
+        // - For k2: @12 (newer=25) -> 10 < 12 -> pruned; @4 (newer=12) -> 4 <= 10 < 12 -> retained
+        long freed = mt.pruneHistory(new long[]{10L});
+        assertThat(freed).isPositive();
+        assertThat(mt.byteSize()).isEqualTo(mt.recomputeByteSize());
+        assertThat(mt.get(key("k1"), 10L)).contains(putRecord("k1", "v10", 10L));
+        assertThat(mt.get(key("k2"), 10L)).contains(putRecord("k2", "w4", 4L));
+        // k3 is not in historyMap while historyMap is non-empty -> reading k3 at seq 10 returns empty
+        assertThat(mt.get(key("k3"), 10L)).isEmpty();
+        // pruneHistory(null) clears all history
+        assertThat(mt.pruneHistory(null)).isPositive();
+        assertThat(mt.byteSize()).isEqualTo(mt.recomputeByteSize());
+
+        // Point-vs-RangeDelete exact sequence and boundary comparisons in get() and scan()
+        DefaultMemTable conflict = new DefaultMemTable();
+        // Insert higher-seq range delete FIRST, lower-seq SECOND to verify older range delete never replaces newer
+        conflict.deleteRange(key("b"), key("e"), 20L);
+        conflict.deleteRange(key("b"), key("e"), 10L);
+        conflict.insert(key("b"), putRecord("b", "vb15", 15L)); // covered by 20L (rd.seq > point.seq)
+        conflict.insert(key("c"), putRecord("c", "vc20", 20L)); // equal seq with 20L (point.seq == rd.seq -> Put wins)
+        conflict.insert(key("d"), putRecord("d", "vd25", 25L)); // newer than 20L (point.seq > rd.seq -> Put wins)
+        conflict.insert(key("e"), putRecord("e", "ve5", 5L));   // at toKey ("e"), outside ["b", "e")
+
+        assertThat(conflict.get(key("b"))).contains(deleteRecord("b", 20L));
+        assertThat(conflict.get(key("b"), 19L)).contains(putRecord("b", "vb15", 15L)); // at 19L, 20L excluded & 10L < 15L
+        assertThat(conflict.get(key("c"))).contains(putRecord("c", "vc20", 20L));    // equal seq: Put wins
+        assertThat(conflict.get(key("d"))).contains(putRecord("d", "vd25", 25L));    // higher seq: Put wins
+        assertThat(conflict.get(key("e"))).contains(putRecord("e", "ve5", 5L));      // toKey is exclusive
+        assertThat(conflict.get(key("b"), 20L)).contains(deleteRecord("b", 20L));    // rd.seq == maxSequence
+
+        // Bounded scan at maxSequence = 20L: rangeDeletes at 20L & 10L included, 21L excluded;
+        // at key "b", synthesized Delete("b", 20L) has same seq 20 as RangeDelete("b".."e", 20L) -> Delete emits before RangeDelete
+        conflict.deleteRange(key("a"), key("z"), 21L);
+        List<InternalRecord> at20 = new ArrayList<>();
+        try (RecordCursor sc = conflict.scan(key("b"), key("e"), 20L)) {
+            while (sc.advance()) {
+                at20.add(sc.current());
+            }
+        }
+        assertThat(at20).containsExactly(
+                deleteRecord("b", 20L),
+                new InternalRecord.RangeDelete(key("b"), key("e"), 20L),
+                new InternalRecord.RangeDelete(key("b"), key("e"), 10L),
+                putRecord("c", "vc20", 20L),
+                deleteRecord("d", 20L)
+        );
     }
 }

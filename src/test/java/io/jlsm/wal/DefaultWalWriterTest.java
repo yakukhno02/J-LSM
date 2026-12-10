@@ -6,23 +6,23 @@ import io.jlsm.api.StorageException;
 import io.jlsm.internal.io.ChannelIO;
 import io.jlsm.internal.io.FaultInjectingStorage;
 import io.jlsm.internal.io.StandardStorageIO;
+import io.jlsm.internal.model.BatchOperation;
 import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
-import org.junit.jupiter.api.io.TempDir;
-import java.util.ArrayList;
-import java.util.List;
-import io.jlsm.internal.model.BatchOperation;
 import io.jlsm.internal.model.RecordKind;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +39,9 @@ class DefaultWalWriterTest {
         private int size;
         private boolean closed;
         private int forceCount;
+        private int closeCount;
+        private boolean throwOnTruncate;
+        private boolean throwOnClose;
         private boolean throwOnWrite;
         private boolean throwOnForce;
         private int failAfterBytes = -1;
@@ -100,6 +103,9 @@ class DefaultWalWriterTest {
         @Override
         public void truncate(long newSize) throws IOException {
             checkNotClosed();
+            if (throwOnTruncate) {
+                throw new IOException("Simulated truncate error");
+            }
             if (newSize < size) {
                 size = (int) newSize;
             }
@@ -115,8 +121,12 @@ class DefaultWalWriterTest {
         }
 
         @Override
-        public void close() {
+        public void close() throws IOException {
+            closeCount++;
             closed = true;
+            if (throwOnClose) {
+                throw new IOException("Simulated close error");
+            }
         }
 
         byte[] toByteArray() {
@@ -325,11 +335,9 @@ class DefaultWalWriterTest {
         }
     }
 
-    // ---- Grader hypothesis test (midterm feedback) ----
-
     @Test
-    @DisplayName("Grader hypothesis: a failed short append followed by a smaller append leaves a readable WAL")
-    void graderShortWriteThenSmallerAppendLeavesReadableLog(@TempDir Path tempDir) throws Exception {
+    @DisplayName("A failed short append followed by a smaller append leaves a readable WAL")
+    void shortWriteFollowedBySmallerAppendPreservesReadableWal(@TempDir Path tempDir) throws Exception {
         Path walPath = tempDir.resolve("000001.wal");
         FaultInjectingStorage storage = new FaultInjectingStorage();
         DefaultWalWriter writer = DefaultWalWriter.create(storage.createNew(walPath), 1L, DurabilityMode.BUFFERED);
@@ -459,5 +467,62 @@ class DefaultWalWriterTest {
 
         byte typeByte = channel.storage[32 + 4 + 8];
         assertThat(typeByte).isEqualTo(DefaultWalWriter.TYPE_RANGE_DELETE);
+    }
+
+    @Test
+    @DisplayName("Validates bytesWritten, range delete limits, suppressed truncate errors, batch error messages, and close failures")
+    void testBytesWrittenLimitsAndFailurePaths() throws Exception {
+        InMemoryChannelIO channel = new InMemoryChannelIO();
+        DefaultWalWriter writer = DefaultWalWriter.create(channel, 7L, DurabilityMode.BUFFERED);
+        assertThat(writer.bytesWritten()).isEqualTo(32L);
+
+        // RANGE_DELETE null & limit validation (single + batch)
+        assertThatThrownBy(() -> writer.append(1L, RecordKind.RANGE_DELETE, bytes("a"), null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> writer.appendRangeDelete(1L, new byte[2000], new byte[2064]))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> writer.appendBatch(1L, List.of(BatchOperation.deleteRange(new byte[2000], new byte[2064]))))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Batch containing RANGE_DELETE + PUT + DELETE (including DELETE with non-null rawValue -> hasPayloadValue=false keeps valLen=0)
+        long beforeBatch = writer.bytesWritten();
+        writer.appendBatch(2L, List.of(
+                BatchOperation.deleteRange(bytes("aa"), bytes("zz")),
+                BatchOperation.put(bytes("kk"), bytes("vv")),
+                new BatchOperation(RecordKind.DELETE, bytes("dd"), new byte[0])
+        ));
+        long expectedBatchLen = 4 + (8 + 1 + 4 + 4) + (9 + 4) + (9 + 4) + (9 + 2);
+        assertThat(writer.bytesWritten()).isEqualTo(beforeBatch + expectedBatchLen);
+
+        // RecordKind.DELETE ignores non-null value
+        long beforeDel = writer.bytesWritten();
+        writer.append(5L, RecordKind.DELETE, bytes("x"), bytes("ignored"));
+        assertThat(writer.bytesWritten()).isEqualTo(beforeDel + 21L + 1L);
+
+        // Write failure + truncate failure preserves message and attaches suppressed exception
+        channel.throwOnWrite = true;
+        channel.throwOnTruncate = true;
+        long offsetBeforeFail = writer.bytesWritten();
+        assertThatThrownBy(() -> writer.append(6L, RecordKind.PUT, bytes("k"), bytes("v")))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.IO);
+                    assertThat(e.getMessage()).contains("Failed to append record at sequence: 6");
+                    assertThat(e.getCause().getSuppressed()).hasSize(1);
+                });
+        assertThat(writer.bytesWritten()).isEqualTo(offsetBeforeFail);
+
+        assertThatThrownBy(() -> writer.appendBatch(7L, List.of(BatchOperation.put(bytes("k"), bytes("v")))))
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.IO);
+                    assertThat(e.getMessage()).contains("Failed to append batch at sequence: 7");
+                    assertThat(e.getCause().getSuppressed()).hasSize(1);
+                });
+
+        // Close failure wraps IOException and subsequent close is idempotent no-op
+        channel.throwOnClose = true;
+        assertThatThrownBy(writer::close)
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+        writer.close();
+        assertThat(channel.closeCount).isEqualTo(1);
     }
 }

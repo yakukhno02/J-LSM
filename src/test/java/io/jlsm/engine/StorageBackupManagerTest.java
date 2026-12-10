@@ -128,16 +128,17 @@ class StorageBackupManagerTest {
         Path dbDir = tempDir.resolve("db-large");
         Path backupDir = tempDir.resolve("backup-large");
         Path restoreDir = tempDir.resolve("restore-large");
+        Files.createDirectories(dbDir);
 
         DatabaseOptions opts = DatabaseOptions.defaults()
                 .withDurabilityMode(io.jlsm.api.DurabilityMode.BUFFERED)
                 .withMemtableBytes(64L * 1024);
-        try (KVDatabase db = KVDatabase.open(dbDir, opts)) {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(dbDir, opts)) {
             for (int i = 0; i < 80; i++) {
-                db.put(bytes(String.format("bk-%04d", i)), bytes("payload-" + "B".repeat(200)));
+                engine.put(bytes(String.format("bk-%04d", i)), bytes("payload-" + "B".repeat(200)));
             }
-            ((DefaultStorageEngine) db).rotateMemTable();
-            ((DefaultStorageEngine) db).flushImmutableMemTable();
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
         }
 
         StorageBackupManager manager = new StorageBackupManager();
@@ -149,5 +150,76 @@ class StorageBackupManagerTest {
             assertThat(restored.get(bytes("bk-0000"))).isNotNull();
             assertThat(restored.get(bytes("bk-0079"))).isNotNull();
         }
+    }
+
+    @Test
+    @DisplayName("Backup validation enforces missing source dir IO, missing SST corruption, skipped WAL, dir target in verifyBackup, and listBackups filters")
+    void testBackupStrictValidationsAndListFilters(@TempDir Path tempDir) throws Exception {
+        StorageBackupManager manager = new StorageBackupManager();
+
+        // Missing source dir throws StorageException(IO) explicitly
+        assertThatThrownBy(() -> manager.createBackup(tempDir.resolve("missing-src"), tempDir.resolve("b-miss")))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+
+        // Manifest referencing missing SSTable throws CORRUPTION; missing WAL is skipped cleanly
+        Path sstMissDir = tempDir.resolve("sst-miss");
+        Files.createDirectories(sstMissDir);
+        Path mPath = sstMissDir.resolve("MANIFEST");
+        try (var ch = new io.jlsm.internal.io.StandardStorageIO().createNew(mPath);
+             var store = io.jlsm.manifest.DefaultManifestStore.open(ch, mPath, io.jlsm.manifest.ManifestSnapshot.empty())) {
+            store.commit(new io.jlsm.manifest.ManifestSnapshot(
+                    1L, 10L, 1L,
+                    List.of(new io.jlsm.manifest.WalMeta(1L, true)),
+                    List.of(new io.jlsm.manifest.TableMeta(2L, 1L, 1L, 1L, 4096L))));
+        }
+        assertThatThrownBy(() -> manager.createBackup(sstMissDir, tempDir.resolve("b-sst-miss")))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Rewrite manifest with NO tables and a missing WAL -> backup succeeds with only MANIFEST
+        Path walMissDir = tempDir.resolve("wal-miss");
+        Files.createDirectories(walMissDir);
+        Path mwPath = walMissDir.resolve("MANIFEST");
+        try (var ch = new io.jlsm.internal.io.StandardStorageIO().createNew(mwPath);
+             var store = io.jlsm.manifest.DefaultManifestStore.open(ch, mwPath, io.jlsm.manifest.ManifestSnapshot.empty())) {
+            store.commit(new io.jlsm.manifest.ManifestSnapshot(
+                    1L, 10L, 1L,
+                    List.of(new io.jlsm.manifest.WalMeta(88L, true)),
+                    List.of()));
+        }
+        Path walMissBackup = tempDir.resolve("b-wal-miss");
+        StorageBackupManager.BackupInfo walMissInfo = manager.createBackup(walMissDir, walMissBackup);
+        assertThat(walMissInfo.entries()).hasSize(1);
+        assertThat(manager.verifyBackup(walMissBackup)).isTrue();
+
+        // Replace backed-up MANIFEST file with a directory of same size/name or unreadable -> verifyBackup catches IOException and returns false
+        Path dirEntryBackup = tempDir.resolve("b-dir-entry");
+        manager.createBackup(walMissDir, dirEntryBackup);
+        Path mBackupFile = dirEntryBackup.resolve("MANIFEST");
+        long mLen = Files.size(mBackupFile);
+        Files.delete(mBackupFile);
+        Files.createDirectories(mBackupFile);
+        assertThat(manager.verifyBackup(dirEntryBackup)).isFalse();
+        assertThat(mLen).isPositive();
+
+        // Malformed metadata entry line (fewer than 3 parts) and count == 0
+        Path zeroMeta = tempDir.resolve("ZERO_META");
+        Files.writeString(zeroMeta, "id\n1\n1\n1\n0\n");
+        assertThat(StorageBackupManager.readMetadata(zeroMeta).entries()).isEmpty();
+        Path badEntryMeta = tempDir.resolve("BAD_ENTRY_META");
+        Files.writeString(badEntryMeta, "id\n1\n1\n1\n2\nbad_line\nMANIFEST,10,10\n");
+        assertThat(StorageBackupManager.readMetadata(badEntryMeta).entries()).hasSize(1);
+
+        // listBackups on regular file returns empty, and in mixed root includes only subdirs with valid BACKUP_META
+        Path regularFile = tempDir.resolve("not-a-dir.txt");
+        Files.writeString(regularFile, "hi");
+        assertThat(manager.listBackups(regularFile)).isEmpty();
+
+        Path root = tempDir.resolve("backup-root");
+        Files.createDirectories(root);
+        Files.writeString(root.resolve("stray-file.txt"), "x");
+        Files.createDirectories(root.resolve("empty-subdir"));
+        Path validSub = root.resolve("valid-backup");
+        manager.createBackup(walMissDir, validSub);
+        assertThat(manager.listBackups(root)).hasSize(1);
     }
 }

@@ -153,4 +153,133 @@ class MemoryBudgetManagerTest {
         manager.checkBackpressure();
         assertThat(manager.allocatedBytes()).isEqualTo(200L);
     }
+
+    @Test
+    @DisplayName("Exact highWatermarkBytes (==) and lowWatermarkBytes (==) boundaries for backpressure, release, and setAllocated")
+    void testExactWatermarkBoundaries() throws Exception {
+        MemoryBudgetManager manager = new MemoryBudgetManager(1000L); // high=800, low=500
+
+        // allocated == highWatermarkBytes - 1 (799) does NOT block or flag pressure
+        manager.setAllocated(799L);
+        assertThat(manager.isUnderMemoryPressure()).isFalse();
+        manager.checkBackpressure();
+        assertThat(manager.backpressureWaitNanos()).isZero();
+
+        // allocated == highWatermarkBytes (800) DOES flag pressure and block checkBackpressure until <= lowWatermarkBytes (500)
+        manager.setAllocated(800L);
+        assertThat(manager.isUnderMemoryPressure()).isTrue();
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch released = new CountDownLatch(1);
+        Thread waiter = new Thread(() -> {
+            entered.countDown();
+            try {
+                manager.checkBackpressure();
+                released.countDown();
+            } catch (StorageException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        waiter.start();
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(60);
+        assertThat(released.getCount()).isEqualTo(1L);
+
+        // release to 501 (lowWatermark + 1) must KEEP waiter blocked
+        manager.release(299L);
+        assertThat(manager.allocatedBytes()).isEqualTo(501L);
+        Thread.sleep(60);
+        assertThat(released.getCount()).isEqualTo(1L);
+
+        // release 1 byte landing on exact lowWatermarkBytes (500) MUST wake waiter
+        manager.release(1L);
+        assertThat(manager.allocatedBytes()).isEqualTo(500L);
+        assertThat(released.await(2, TimeUnit.SECONDS)).isTrue();
+        waiter.join();
+
+        // Test setAllocated boundary: old=800 -> 501 stays blocked -> 500 wakes waiter
+        manager.setAllocated(800L);
+        CountDownLatch entered2 = new CountDownLatch(1);
+        CountDownLatch released2 = new CountDownLatch(1);
+        Thread waiter2 = new Thread(() -> {
+            entered2.countDown();
+            try {
+                manager.checkBackpressure();
+                released2.countDown();
+            } catch (StorageException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        waiter2.start();
+        assertThat(entered2.await(2, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(60);
+
+        manager.setAllocated(501L);
+        Thread.sleep(60);
+        assertThat(released2.getCount()).isEqualTo(1L);
+
+        manager.setAllocated(500L);
+        assertThat(released2.await(2, TimeUnit.SECONDS)).isTrue();
+        waiter2.join();
+    }
+
+    @Test
+    @DisplayName("Validates DatabaseOptions constructor watermarks, exact calculateEffectiveBudget formula, bounded waitNanos, and close unblocking")
+    void testBudgetOptionsWatermarksAndCloseUnblockWaiter() throws Exception {
+        DatabaseOptions customOpts = DatabaseOptions.defaults()
+                .withMemtableBytes(4_000_000L)
+                .withMaxSnapshotBytes(500_000L);
+        long expectedBudget = Runtime.getRuntime().maxMemory() < 128L * 1024 * 1024
+                ? MemoryBudgetManager.calculateEffectiveBudget(customOpts)
+                : 8_500_000L;
+        assertThat(MemoryBudgetManager.calculateEffectiveBudget(customOpts)).isEqualTo(expectedBudget);
+
+        MemoryBudgetManager fromOpts = new MemoryBudgetManager(customOpts);
+        assertThat(fromOpts.maxBudgetBytes()).isEqualTo(expectedBudget);
+        assertThat(fromOpts.highWatermarkBytes()).isEqualTo((long) (expectedBudget * 0.80));
+        assertThat(fromOpts.lowWatermarkBytes()).isEqualTo((long) (expectedBudget * 0.50));
+
+        // Interrupt flag is restored when checkBackpressure catches InterruptedException, and waitNanos is reasonable (elapsed = end - start, not +)
+        MemoryBudgetManager mgr = new MemoryBudgetManager(1000L);
+        mgr.setAllocated(900L);
+        AtomicBoolean interruptFlagPreserved = new AtomicBoolean(false);
+        CountDownLatch startedInt = new CountDownLatch(1);
+        CountDownLatch finishedInt = new CountDownLatch(1);
+        Thread tInt = new Thread(() -> {
+            startedInt.countDown();
+            try {
+                mgr.checkBackpressure();
+            } catch (StorageException e) {
+                interruptFlagPreserved.set(e.code() == ErrorCode.INTERRUPTED && Thread.currentThread().isInterrupted());
+                finishedInt.countDown();
+            }
+        });
+        tInt.start();
+        assertThat(startedInt.await(2, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(40);
+        tInt.interrupt();
+        assertThat(finishedInt.await(2, TimeUnit.SECONDS)).isTrue();
+        tInt.join();
+        assertThat(interruptFlagPreserved.get()).isTrue();
+        assertThat(mgr.backpressureWaitNanos()).isPositive().isLessThan(10_000_000_000L);
+
+        // close() while a waiter is blocked inside checkBackpressure() wakes and exits via !closed condition
+        CountDownLatch enteredClose = new CountDownLatch(1);
+        CountDownLatch exitedClose = new CountDownLatch(1);
+        Thread tClose = new Thread(() -> {
+            enteredClose.countDown();
+            try {
+                mgr.checkBackpressure();
+                exitedClose.countDown();
+            } catch (StorageException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        tClose.start();
+        assertThat(enteredClose.await(2, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(40);
+        mgr.close();
+        assertThat(exitedClose.await(2, TimeUnit.SECONDS)).isTrue();
+        tClose.join();
+    }
 }

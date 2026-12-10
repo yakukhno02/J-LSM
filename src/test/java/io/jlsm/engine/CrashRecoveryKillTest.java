@@ -130,13 +130,10 @@ class CrashRecoveryKillTest {
         }
     }
 
-    // ---- Grader hypothesis test (midterm feedback) ----
-
     @Test
-    @DisplayName("Grader hypothesis: a crash after a rotation created the new WAL but before its MANIFEST frame was written still reopens")
-    void graderCrashBetweenWalCreationAndManifestCommitReopens(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Process crash after WAL rotation created the new WAL before MANIFEST frame was committed still reopens cleanly")
+    void processCrashBetweenWalCreationAndManifestCommitRecoversCleanly(@TempDir Path tempDir) throws Exception {
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        // Where the classes were loaded from, so the test works from any working directory.
         String fullClasspath = classLocation(DefaultStorageEngine.class) + File.pathSeparator
                 + classLocation(RotationCrashWorker.class) + File.pathSeparator
                 + System.getProperty("java.class.path");

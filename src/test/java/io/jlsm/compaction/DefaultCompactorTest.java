@@ -673,4 +673,23 @@ class DefaultCompactorTest {
         @Override
         public void close() {}
     }
+
+    @Test
+    @DisplayName("SplitRecordCursor packs records fitting exactly DATA_BLOCK_USABLE_PAYLOAD without spilling into extra block")
+    void testSplitRecordCursorExactBlockPayloadFit() throws Exception {
+        // Record 1 uses 17 + 1 + 2018 = 2036 bytes; Record 2 uses 17 + 1 + 2030 = 2048 bytes -> 2036 + 2048 == 4084 == DATA_BLOCK_USABLE_PAYLOAD
+        InternalRecord r1 = InternalRecord.put(key("a"), new byte[2018], 1L);
+        InternalRecord r2 = InternalRecord.put(key("b"), new byte[2030], 2L);
+        // Header(32) + 1*Block(4096) + Bloom(32) + SparseIdx(8 + 1*(24+1) = 33) + Footer(36) = 4229 bytes
+        ListCursor src = new ListCursor(List.of(r1, r2));
+        src.advance();
+        DefaultCompactor.SplitRecordCursor cursor = new DefaultCompactor.SplitRecordCursor(src, 4300L);
+        assertThat(cursor.advance()).isTrue();
+        assertThat(cursor.current()).isEqualTo(r1);
+        assertThat(cursor.advance()).isTrue();
+        assertThat(cursor.current()).isEqualTo(r2);
+        assertThat(cursor.advance()).isFalse();
+        assertThat(cursor.hasRemainingPartitions()).isFalse();
+        cursor.close();
+    }
 }

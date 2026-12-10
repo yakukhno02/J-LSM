@@ -39,6 +39,7 @@ class DefaultWalReaderTest {
         private byte[] storage;
         private int size;
         private boolean closed;
+        private int forceCount;
 
         InMemoryChannelIO() {
             this.storage = new byte[256];
@@ -92,6 +93,11 @@ class DefaultWalReaderTest {
         @Override
         public void force(boolean metadata) throws IOException {
             checkNotClosed();
+            forceCount++;
+        }
+
+        int forceCount() {
+            return forceCount;
         }
 
         @Override
@@ -329,11 +335,9 @@ class DefaultWalReaderTest {
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
     }
 
-    // ---- Grader hypothesis test (midterm feedback) ----
-
     @Test
-    @DisplayName("Grader hypothesis: an empty PUT value survives the WAL round trip as an empty value, not as null")
-    void graderEmptyValueSurvivesRoundTrip() throws Exception {
+    @DisplayName("Empty PUT value survives the WAL round trip as an empty byte array rather than null")
+    void emptyPutValueSurvivesWalRoundTripAsEmptyByteArray() throws Exception {
         InMemoryChannelIO writeChannel = new InMemoryChannelIO();
         try (DefaultWalWriter writer = DefaultWalWriter.create(writeChannel, 1L, DurabilityMode.BUFFERED)) {
             writer.append(1L, RecordKind.PUT, bytes("k"), new byte[0]);
@@ -738,5 +742,180 @@ class DefaultWalReaderTest {
         byte[] out = Arrays.copyOf(a, a.length + b.length);
         System.arraycopy(b, 0, out, a.length, b.length);
         return out;
+    }
+
+    @Test
+    @DisplayName("inspectReadOnly counts valid records and torn frames without truncating, and rejects closed readers or mid-file corruption")
+    void testInspectReadOnlyAllBranches() throws Exception {
+        // 1. Empty WAL (header only)
+        byte[] headerOnly = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 0, DefaultWalWriter.HEADER_SIZE);
+        try (DefaultWalReader rEmpty = DefaultWalReader.open(new InMemoryChannelIO(headerOnly), TEST_PATH)) {
+            DefaultWalReader.WalInspection insp = rEmpty.inspectReadOnly();
+            assertThat(insp.recordCount()).isZero();
+            assertThat(insp.tornFrames()).isZero();
+        }
+
+        // 2. Valid mixed WAL: PUT + DELETE + RANGE_DELETE + 3-op BATCH = 6 records
+        InMemoryChannelIO writeCh = new InMemoryChannelIO();
+        try (DefaultWalWriter w = DefaultWalWriter.create(writeCh, 1L, DurabilityMode.BUFFERED)) {
+            w.append(1L, RecordKind.PUT, bytes("k1"), bytes("v1"));
+            w.append(2L, RecordKind.DELETE, bytes("k2"), null);
+            w.appendRangeDelete(3L, bytes("a"), bytes("z"));
+            w.appendBatch(4L, List.of(
+                    BatchOperation.put(bytes("b1"), bytes("v1")),
+                    BatchOperation.delete(bytes("b2")),
+                    BatchOperation.deleteRange(bytes("c1"), bytes("c9"))
+            ));
+        }
+        byte[] validBytes = writeCh.toByteArray();
+        InMemoryChannelIO chValid = new InMemoryChannelIO(validBytes);
+        try (DefaultWalReader rValid = DefaultWalReader.open(chValid, TEST_PATH)) {
+            DefaultWalReader.WalInspection insp = rValid.inspectReadOnly();
+            assertThat(insp.recordCount()).isEqualTo(6L);
+            assertThat(insp.tornFrames()).isZero();
+            assertThat(chValid.size()).isEqualTo(validBytes.length);
+            assertThat(chValid.forceCount()).isZero();
+        }
+
+        // 3. Torn payload tail (< full frame) -> tornFrames == 1, file size preserved (read-only)
+        byte[] tornTail = Arrays.copyOf(validBytes, validBytes.length - 5);
+        InMemoryChannelIO chTorn = new InMemoryChannelIO(tornTail);
+        try (DefaultWalReader rTorn = DefaultWalReader.open(chTorn, TEST_PATH)) {
+            DefaultWalReader.WalInspection insp = rTorn.inspectReadOnly();
+            assertThat(insp.recordCount()).isEqualTo(3L);
+            assertThat(insp.tornFrames()).isEqualTo(1);
+            assertThat(chTorn.size()).isEqualTo(tornTail.length);
+            assertThat(chTorn.forceCount()).isZero();
+        }
+
+        // 4. Exact 21-byte corrupted frame header at EOF -> tornFrames == 1 (currentOffset + 21 == fileSize)
+        byte[] bad21 = buildFrame(1L, (byte) 99, 0, 0, new byte[0]);
+        byte[] data21 = concat(headerOnly, bad21);
+        try (DefaultWalReader r21 = DefaultWalReader.open(new InMemoryChannelIO(data21), TEST_PATH)) {
+            DefaultWalReader.WalInspection insp = r21.inspectReadOnly();
+            assertThat(insp.recordCount()).isZero();
+            assertThat(insp.tornFrames()).isEqualTo(1);
+        }
+
+        // 5. Corrupted frame with 22 bytes remaining (currentOffset + 21 < fileSize) -> rethrows CorruptedLogException
+        byte[] bad22 = buildFrame(1L, (byte) 99, 0, 0, new byte[]{1});
+        byte[] data22 = concat(headerOnly, bad22);
+        try (DefaultWalReader r22 = DefaultWalReader.open(new InMemoryChannelIO(data22), TEST_PATH)) {
+            assertThatThrownBy(r22::inspectReadOnly)
+                    .isInstanceOf(CorruptedLogException.class)
+                    .satisfies(e -> assertThat(((CorruptedLogException) e).offset()).isEqualTo(32L + 12L));
+        }
+
+        // 6. Closed reader and IO error during inspectReadOnly
+        DefaultWalReader closedReader = DefaultWalReader.open(new InMemoryChannelIO(headerOnly), TEST_PATH);
+        closedReader.close();
+        assertThatThrownBy(closedReader::inspectReadOnly)
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CLOSED));
+
+        ChannelIO failSizeAfterOpen = new InMemoryChannelIO(headerOnly) {
+            int calls = 0;
+            @Override
+            public long size() throws IOException {
+                if (++calls > 1) throw new IOException("io boom");
+                return super.size();
+            }
+        };
+        try (DefaultWalReader rIo = DefaultWalReader.open(failSizeAfterOpen, TEST_PATH)) {
+            assertThatThrownBy(rIo::inspectReadOnly)
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+        }
+    }
+
+    @Test
+    @DisplayName("Kills boundary and offset mutants in recoverAndTruncateTail and readAndValidateFrame")
+    void testRecoveryBoundariesAndFrameValidationDetails() throws Exception {
+        byte[] headerOnly = createValidWalHeader(1L, DefaultWalWriter.FORMAT_VERSION, 0, DefaultWalWriter.HEADER_SIZE);
+
+        // Clean WAL returns exact fileSize without force(true)
+        byte[] onePut = concat(headerOnly, buildFrame(1L, DefaultWalWriter.TYPE_PUT, 1, 1, bytes("ab")));
+        InMemoryChannelIO cleanCh = new InMemoryChannelIO(onePut);
+        try (DefaultWalReader r = DefaultWalReader.open(cleanCh, TEST_PATH)) {
+            assertThat(r.recoverAndTruncateTail()).isEqualTo(onePut.length);
+            assertThat(cleanCh.forceCount()).isZero();
+        }
+
+        // Torn tail invokes truncate AND force(true)
+        InMemoryChannelIO tornCh = new InMemoryChannelIO(Arrays.copyOf(onePut, headerOnly.length + 10));
+        try (DefaultWalReader r = DefaultWalReader.open(tornCh, TEST_PATH)) {
+            assertThat(r.recoverAndTruncateTail()).isEqualTo(32L);
+            assertThat(tornCh.forceCount()).isEqualTo(1);
+        }
+
+        // Valid 21-byte DELETE frame (keyLen=0, valLen=0) at exact EOF parses; 20 bytes returns torn
+        byte[] minDelete21 = buildFrame(7L, DefaultWalWriter.TYPE_DELETE, 0, 0, new byte[0]);
+        try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(concat(headerOnly, minDelete21)), TEST_PATH);
+             RecordCursor c = r.openCursor()) {
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current().kind()).isEqualTo(RecordKind.DELETE);
+            assertThat(c.current().key().bytes()).isEmpty();
+            assertThat(c.advance()).isFalse();
+        }
+        try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(concat(headerOnly, Arrays.copyOf(minDelete21, 20))), TEST_PATH)) {
+            assertThat(r.inspectReadOnly().tornFrames()).isEqualTo(1);
+        }
+
+        // Exact boundary keyLen + valLen == MAX_KEY_VALUE_TOTAL_BYTES (valid) and RANGE_DELETE with empty valLen == 0
+        int max = DefaultWalWriter.MAX_KEY_VALUE_TOTAL_BYTES;
+        byte[] maxBody = new byte[max];
+        Arrays.fill(maxBody, (byte) 'a');
+        byte[] maxPutFrame = buildFrame(10L, DefaultWalWriter.TYPE_PUT, 2000, max - 2000, maxBody);
+        byte[] rdFrame = buildFrame(11L, DefaultWalWriter.TYPE_RANGE_DELETE, 1, 1, bytes("az"));
+        byte[] boundaryWal = concat(headerOnly, concat(maxPutFrame, rdFrame));
+        try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(boundaryWal), TEST_PATH);
+             RecordCursor c = r.openCursor()) {
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current().key().bytes()).hasSize(2000);
+            assertThat(c.current().value()).hasSize(max - 2000);
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current()).isInstanceOf(InternalRecord.RangeDelete.class);
+            assertThat(((InternalRecord.RangeDelete) c.current()).toKey().bytes()).isEqualTo(bytes("z"));
+        }
+
+        // Batch with DELETE having non-zero forged opValLen (zeroed out by reader) and RANGE_DELETE with empty fromKey < non-empty toKey
+        byte[] delZeroOp = encodeOp(DefaultWalWriter.TYPE_DELETE, 1, 5, bytes("k"));
+        byte[] rdOp = encodeOp(DefaultWalWriter.TYPE_RANGE_DELETE, 0, 1, bytes("r"));
+        byte[] mixBatch = concat(delZeroOp, rdOp);
+        byte[] batchFrame = buildFrame(20L, DefaultWalWriter.TYPE_BATCH, 2, mixBatch.length, mixBatch);
+        try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(concat(headerOnly, batchFrame)), TEST_PATH);
+             RecordCursor c = r.openCursor()) {
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current().kind()).isEqualTo(RecordKind.DELETE);
+            assertThat(c.current().sequence()).isEqualTo(20L);
+            assertThat(c.advance()).isTrue();
+            assertThat(c.current().kind()).isEqualTo(RecordKind.RANGE_DELETE);
+            assertThat(c.current().sequence()).isEqualTo(21L);
+            assertThat(c.advance()).isFalse();
+        }
+
+        // Batch exact boundary: op1 valid 10B (DELETE k), op2 has 8B (< 9B) -> fails at offset 32+21
+        byte[] partialOp2 = concat(encodeOp(DefaultWalWriter.TYPE_DELETE, 1, 0, bytes("k")), new byte[8]);
+        byte[] partialOp2Frame = buildFrame(30L, DefaultWalWriter.TYPE_BATCH, 2, partialOp2.length, partialOp2);
+
+        record CorruptedCase(byte[] frame, long expectedOffset) {}
+        List<CorruptedCase> cases = List.of(
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_PUT, 1, -1, new byte[]{1}), 32L + 13L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_PUT, 2000, max - 1999, new byte[]{1}), 32L + 13L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, -1, new byte[]{1}), 32L + 13L),
+                new CorruptedCase(partialOp2Frame, 32L + 21L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 9, encodeOp(DefaultWalWriter.TYPE_PUT, 1, -1, new byte[0])), 32L + 21L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 9, encodeOp(DefaultWalWriter.TYPE_PUT, 2000, max - 1999, new byte[0])), 32L + 21L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 12, encodeOp(DefaultWalWriter.TYPE_PUT, 2, 2, bytes("123"))), 32L + 21L),
+                new CorruptedCase(buildFrame(1L, DefaultWalWriter.TYPE_BATCH, 1, 12, concat(encodeOp(DefaultWalWriter.TYPE_PUT, 1, 1, bytes("kv")), new byte[]{9})), 32L + 21L),
+                new CorruptedCase(buildFrame(1L, (byte) 99, 0, 0, new byte[]{1}), 32L + 12L)
+        );
+        for (CorruptedCase cc : cases) {
+            byte[] walData = concat(headerOnly, cc.frame());
+            try (DefaultWalReader r = DefaultWalReader.open(new InMemoryChannelIO(walData), TEST_PATH);
+                 RecordCursor c = r.openCursor()) {
+                assertThatThrownBy(c::advance)
+                        .isInstanceOf(CorruptedLogException.class)
+                        .satisfies(e -> assertThat(((CorruptedLogException) e).offset()).isEqualTo(cc.expectedOffset()));
+            }
+        }
     }
 }

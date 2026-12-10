@@ -73,17 +73,21 @@ class DefaultMergedIteratorTest {
                 .hasMessageContaining("Error closing input cursor")
                 .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
 
-        // Equal key & equal sequence tie-breaker chooses lower cursor index
-        RecordCursor c0 = new ListRecordCursor(List.of(put("tie", "first", 10L)));
+        // Equal key & equal sequence tie-breaker chooses lower cursor index even when c1 is already in the heap
+        RecordCursor c0 = new ListRecordCursor(List.of(put("a", "lead", 10L), put("tie", "first", 10L)));
         RecordCursor c1 = new ListRecordCursor(List.of(put("tie", "second", 10L)));
         try (DefaultMergedIterator tieIter = new DefaultMergedIterator(List.of(c0, c1), false)) {
+            assertThat(tieIter.advance()).isTrue();
+            assertThat(tieIter.current().key()).isEqualTo(key("a"));
             assertThat(tieIter.advance()).isTrue();
             assertThat(new String(tieIter.current().value(), StandardCharsets.UTF_8)).isEqualTo("first");
             assertThat(tieIter.advance()).isFalse();
         }
-        RecordCursor c1b = new ListRecordCursor(List.of(put("tie", "second", 10L)));
+        RecordCursor c1b = new ListRecordCursor(List.of(put("a", "lead", 10L), put("tie", "second", 10L)));
         RecordCursor c0b = new ListRecordCursor(List.of(put("tie", "first", 10L)));
         try (DefaultMergedIterator tieIterRev = new DefaultMergedIterator(List.of(c1b, c0b), false)) {
+            assertThat(tieIterRev.advance()).isTrue();
+            assertThat(tieIterRev.current().key()).isEqualTo(key("a"));
             assertThat(tieIterRev.advance()).isTrue();
             assertThat(new String(tieIterRev.current().value(), StandardCharsets.UTF_8)).isEqualTo("second");
             assertThat(tieIterRev.advance()).isFalse();
@@ -309,29 +313,70 @@ class DefaultMergedIteratorTest {
             );
         }
 
-        // 3. Partial overlap ("0".."d"@20, "a".."d"@10 vs "a".."z"@5): partial ranges do not subsume wider ["a".."z")
+        // 2b. When shadowed winner is skipped while a duplicate RangeDelete was deferred, deferred RangeDelete still emits immediately
+        RecordCursor shadowedPut = new ListRecordCursor(List.of(put("a", "va", 10L)));
+        RecordCursor dupRd = new ListRecordCursor(List.of(new InternalRecord.RangeDelete(key("a"), key("b"), 25L)));
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(
+                List.of(shadowedPut, dupRd), true, List.of(new RangeTombstone(key("a"), key("z"), 20L)))) {
+            List<InternalRecord> out = new ArrayList<>();
+            while (iter.advance()) {
+                out.add(iter.current());
+            }
+            assertThat(out).containsExactly(new InternalRecord.RangeDelete(key("a"), key("b"), 25L));
+        }
+
+        // 3. Exact same fromKey subsumption ["a".."z")@20 subsumes ["a".."y")@10, while partial overlap is retained
         RecordCursor top = new ListRecordCursor(List.of(
                 new InternalRecord.RangeDelete(key("0"), key("d"), 20L),
-                put("a", "va", 15L)
+                put("a", "va", 15L),
+                new InternalRecord.RangeDelete(key("a"), key("z"), 18L)
         ));
         RecordCursor wider = new ListRecordCursor(List.of(
-                new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
-                new InternalRecord.RangeDelete(key("a"), key("c"), 3L) // fully subsumed by ["a".."z"@5) and ["0".."d"@20)
+                new InternalRecord.RangeDelete(key("a"), key("y"), 10L), // exact fromKey match subsumed by ["a".."z"@18)
+                new InternalRecord.RangeDelete(key("a"), key("c"), 3L),  // subsumed by ["0".."d"@20)
+                new InternalRecord.RangeDelete(key("m"), key("z"), 25L)
         ));
         RecordCursor narrower = new ListRecordCursor(List.of(
-                new InternalRecord.RangeDelete(key("a"), key("d"), 10L)
+                new InternalRecord.RangeDelete(key("0"), key("e"), 5L),   // NOT subsumed (ends after "d")
+                new InternalRecord.RangeDelete(key("a"), key("d"), 10L),  // subsumed by ["0".."d"@20)
+                new InternalRecord.RangeDelete(key("a"), key("z"), 10L)   // NOT subsumed by ["b".."z"@30) if checked, wait: ["a".."z"@18) subsumes this
         ));
         try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(top, wider, narrower), true)) {
             List<InternalRecord> out = new ArrayList<>();
             while (iter.advance()) {
                 out.add(iter.current());
             }
-            // "0".."d"@20 emitted; Put("a"@15) shadowed by "0".."d"@20;
-            // "a".."d"@10 subsumed by "0".."d"@20; "a".."c"@3 subsumed; "a".."z"@5 retained!
             assertThat(out).containsExactly(
                     new InternalRecord.RangeDelete(key("0"), key("d"), 20L),
-                    new InternalRecord.RangeDelete(key("a"), key("z"), 5L)
+                    new InternalRecord.RangeDelete(key("0"), key("e"), 5L),
+                    new InternalRecord.RangeDelete(key("a"), key("z"), 18L),
+                    new InternalRecord.RangeDelete(key("m"), key("z"), 25L)
             );
+        }
+    }
+
+    @Test
+    @DisplayName("Unsorted initial range tombstones are sorted and respect exact [fromKey, toKey) sweep-line bounds")
+    void testUnsortedRangeTombstonesAndExactWindowBoundaries() throws Exception {
+        RecordCursor recs = new ListRecordCursor(List.of(
+                put("b", "vb", 5L),
+                put("d", "vd", 5L),
+                put("m", "vm", 5L),
+                put("p", "vp", 5L)
+        ));
+        // Unsorted order: ["m".."p") before ["b".."d") and completely skipped ["a".."b")
+        List<RangeTombstone> unsorted = List.of(
+                new RangeTombstone(key("m"), key("p"), 10L),
+                new RangeTombstone(key("a"), key("b"), 10L),
+                new RangeTombstone(key("b"), key("d"), 10L)
+        );
+        try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(recs), false, unsorted)) {
+            List<String> keys = new ArrayList<>();
+            while (iter.advance()) {
+                keys.add(new String(iter.current().key().bytes(), StandardCharsets.UTF_8));
+            }
+            // "b" == fromKey is shadowed, "m" == fromKey is shadowed; "d" == toKey & "p" == toKey survive
+            assertThat(keys).containsExactly("d", "p");
         }
     }
 

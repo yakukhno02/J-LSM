@@ -1,5 +1,6 @@
 package io.jlsm.compaction;
 
+import io.jlsm.sst.DataBlockEncoder;
 import io.jlsm.sst.TableHandle;
 
 import java.util.ArrayList;
@@ -126,10 +127,11 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
             Objects.requireNonNull(handle, "liveTables cannot contain null TableHandle");
         }
 
+        long compactableLimit = fullTableThresholdBytes();
         List<TableHandle> ordered = sortChronologically(liveTables);
         List<TableHandle> compactableTables = new ArrayList<>();
         for (TableHandle handle : ordered) {
-            if (handle.fileSize() < targetFileSizeBytes) {
+            if (handle.fileSize() < compactableLimit) {
                 compactableTables.add(handle);
             }
         }
@@ -147,7 +149,7 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
             List<TableHandle> bucketSmall = new ArrayList<>();
             long smallBytes = 0L;
             for (TableHandle table : bucket.tables()) {
-                if (table.fileSize() < targetFileSizeBytes) {
+                if (table.fileSize() < compactableLimit) {
                     bucketSmall.add(table);
                     smallBytes += Math.max(1L, table.fileSize());
                 }
@@ -188,6 +190,14 @@ public final class SizeTieredCompactionPlanner implements CompactionPlanner {
                 includesBase,
                 0
         ));
+    }
+
+    private long fullTableThresholdBytes() {
+        if (targetFileSizeBytes <= 2L * DataBlockEncoder.BLOCK_SIZE) {
+            return targetFileSizeBytes;
+        }
+        long slack = Math.min(targetFileSizeBytes / 8L, 3L * DataBlockEncoder.BLOCK_SIZE);
+        return targetFileSizeBytes - slack;
     }
 
     private static boolean isBaseGenerationIncluded(List<TableHandle> selected, List<TableHandle> allSortedTables) {
