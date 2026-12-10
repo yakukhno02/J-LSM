@@ -507,6 +507,7 @@ class DefaultTableHandleTest {
             assertThat(handle.sparseIndex()).isNotNull();
             assertThat(handle.sparseIndex().blocks()).hasSize(1);
             assertThat(handle.mightContain(key("k1"))).isTrue();
+            assertThat(handle.channel()).isNotNull();
         }
     }
 
@@ -555,5 +556,102 @@ class DefaultTableHandleTest {
 
         @Override
         public void close() {}
+    }
+
+    @Test
+    @DisplayName("Kills DefaultTableHandle refcount, block-skip break, higher-seq duplicate key, SingleTableCursor boundary, and closeChannel error mutants")
+    void testHandleRefCountBlockBreakAndCursorBoundaries() throws Exception {
+        // 1. unpin() at 0 active pins throws ISE; multiple pins keep handle open until last unpin; closeChannel logs and completes on close IOException
+        DefaultSSTableFlusher noBloom = new DefaultSSTableFlusher(tempDir, storageIO, false);
+        String pad = "P".repeat(2000);
+        // 3 blocks:
+        // block 0: "b"@10, "k_dup"@10
+        // block 1: "k_dup"@20 (higher seq across block boundary!), "m"@5
+        // block 2: "z"@1
+        TableMeta multiMeta = noBloom.build(50L, new ListCursor(List.of(
+                put("b", pad, 10L),
+                put("k_dup", pad, 10L),
+                put("k_dup", pad, 20L),
+                put("m", pad, 5L),
+                put("z", pad, 1L)
+        )));
+        Path sstPath = noBloom.sstPath(50L);
+        io.jlsm.internal.io.ChannelIO realCh = storageIO.openRead(sstPath);
+        java.util.concurrent.atomic.AtomicInteger dataBlockReads = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean throwOnClose = new java.util.concurrent.atomic.AtomicBoolean(false);
+        io.jlsm.internal.io.ChannelIO countingCh = new io.jlsm.internal.io.ChannelIO() {
+            @Override public int read(java.nio.ByteBuffer dst, long position) throws java.io.IOException {
+                if (dst.remaining() == DataBlockEncoder.BLOCK_SIZE) {
+                    dataBlockReads.incrementAndGet();
+                }
+                return realCh.read(dst, position);
+            }
+            @Override public int write(java.nio.ByteBuffer src, long position) throws java.io.IOException { return realCh.write(src, position); }
+            @Override public long size() throws java.io.IOException { return realCh.size(); }
+            @Override public void truncate(long size) throws java.io.IOException { realCh.truncate(size); }
+            @Override public void force(boolean metaData) throws java.io.IOException { realCh.force(metaData); }
+            @Override public void close() throws java.io.IOException {
+                try {
+                    realCh.close();
+                } finally {
+                    if (throwOnClose.get()) {
+                        throw new java.io.IOException("close channel boom");
+                    }
+                }
+            }
+        };
+
+        DefaultTableHandle handle = DefaultTableHandle.open(countingCh, multiMeta);
+        assertThat(handle.sparseIndex().blocks()).hasSizeGreaterThanOrEqualTo(3);
+
+        // unpin without active pin throws IllegalStateException
+        assertThatThrownBy(handle::unpin).isInstanceOf(IllegalStateException.class);
+
+        // get("k_dup") across blocks picks higher seq 20L
+        assertThat(handle.get(key("k_dup"))).isPresent().hasValueSatisfying(r -> assertThat(r.sequence()).isEqualTo(20L));
+
+        // get("b") (only in block 0, while block 1 firstKey > "b"): must break without reading block 1..N!
+        dataBlockReads.set(0);
+        assertThat(handle.get(key("b"))).isPresent().hasValueSatisfying(r -> assertThat(r.sequence()).isEqualTo(10L));
+        int readsForBlock0Only = dataBlockReads.get();
+        assertThat(readsForBlock0Only).isEqualTo(1);
+
+        // get("a_absent") before firstKey on non-bloom table reads 0 data blocks
+        dataBlockReads.set(0);
+        assertThat(handle.get(key("a"))).isEmpty();
+        assertThat(dataBlockReads.get()).isZero();
+
+        // SingleTableCursor with exact toKey == meta.firstKey() exits without reading trailing blocks
+        byte[] secondBlockFirstKey = handle.sparseIndex().blocks().get(1).firstKey();
+        ByteKey toAtBlock1 = ByteKey.copyOf(secondBlockFirstKey);
+        if (!toAtBlock1.equals(key("b"))) {
+            dataBlockReads.set(0);
+            try (RecordCursor c = handle.scan(key("b"), toAtBlock1)) {
+                while (c.advance()) {
+                    assertThat(c.current().key()).isLessThan(toAtBlock1);
+                }
+            }
+            assertThat(dataBlockReads.get()).isLessThan(handle.sparseIndex().blocks().size());
+        }
+
+        // SingleTableCursor with exact non-empty [from, to) inside block where first record matches and stops at toKey
+        try (RecordCursor c = handle.scan(key("m"), key("z"))) {
+            List<String> keys = new ArrayList<>();
+            while (c.advance()) {
+                keys.add(new String(c.current().key().bytes(), StandardCharsets.UTF_8));
+            }
+            assertThat(keys).containsExactly("m");
+        }
+
+        // Multiple pins keep channel open across handle.close() until final unpin, and closeChannel() handles IOException
+        handle.pin();
+        handle.pin();
+        handle.close();
+        assertThat(handle.isClosed()).isFalse();
+        handle.unpin();
+        assertThat(handle.isClosed()).isFalse();
+        throwOnClose.set(true);
+        handle.unpin();
+        assertThat(handle.isClosed()).isTrue();
     }
 }

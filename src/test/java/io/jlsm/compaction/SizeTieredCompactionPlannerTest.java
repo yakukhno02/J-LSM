@@ -95,7 +95,6 @@ class SizeTieredCompactionPlannerTest {
         CompactionPlan plan = planOpt.get();
         assertThat(plan.selectedTables()).containsExactly(small1, small2, small3);
         assertThat(plan.includesBaseGeneration()).isFalse();
-        // Crucial LSM invariant: cannot purge tombstones when baseHuge (older table) is not part of compaction!
         assertThat(plan.retainTombstones()).isTrue();
         assertThat(plan.tierIndex()).isEqualTo(1);
     }
@@ -259,12 +258,30 @@ class SizeTieredCompactionPlannerTest {
         assertThat(planByCount).isPresent();
         assertThat(planByCount.get().selectedTables()).containsExactly(b1_t1, b1_t2, b1_t3);
 
-        // Tie in table count (2 vs 2): prefer smaller total bytes (Bucket 1 has 20KB each vs Bucket 0 has 100KB each)
+        // Larger older bucket (3 tables) BEFORE smaller newer bucket (2 tables): must keep older 3-table bucket
+        TableHandle early3_1 = stubTable(101L, 1L, 10L, 10L, 100_000L);
+        TableHandle early3_2 = stubTable(102L, 11L, 20L, 10L, 100_000L);
+        TableHandle early3_3 = stubTable(103L, 21L, 30L, 10L, 100_000L);
+        TableHandle late2_1 = stubTable(104L, 31L, 40L, 10L, 250_000L);
+        TableHandle late2_2 = stubTable(105L, 41L, 50L, 10L, 250_000L);
+        Optional<CompactionPlan> keepLargerFirst = planner.plan(List.of(early3_1, early3_2, early3_3, late2_1, late2_2));
+        assertThat(keepLargerFirst).isPresent();
+        assertThat(keepLargerFirst.get().selectedTables()).containsExactly(early3_1, early3_2, early3_3);
+
+        // Tie in table count (2 vs 2): prefer smaller total bytes in both orderings
         TableHandle s1 = stubTable(6L, 51L, 60L, 5L, 20_000L);
         TableHandle s2 = stubTable(7L, 61L, 70L, 5L, 20_000L);
         Optional<CompactionPlan> planByBytes = planner.plan(List.of(b0_t1, b0_t2, s1, s2));
         assertThat(planByBytes).isPresent();
         assertThat(planByBytes.get().selectedTables()).containsExactly(s1, s2);
+
+        TableHandle sOld1 = stubTable(201L, 1L, 10L, 5L, 20_000L);
+        TableHandle sOld2 = stubTable(202L, 11L, 20L, 5L, 20_000L);
+        TableHandle bNew1 = stubTable(203L, 21L, 30L, 5L, 100_000L);
+        TableHandle bNew2 = stubTable(204L, 31L, 40L, 5L, 100_000L);
+        Optional<CompactionPlan> keepSmallerFirst = planner.plan(List.of(sOld1, sOld2, bNew1, bNew2));
+        assertThat(keepSmallerFirst).isPresent();
+        assertThat(keepSmallerFirst.get().selectedTables()).containsExactly(sOld1, sOld2);
 
         // Chronological sorting when input list is unordered
         Optional<CompactionPlan> unorderedPlan = planner.plan(List.of(s2, b0_t2, s1, b0_t1));
@@ -280,6 +297,47 @@ class SizeTieredCompactionPlannerTest {
         Optional<CompactionPlan> tieStartIdx = planner.plan(List.of(e1, e2, midHuge, l1, l2));
         assertThat(tieStartIdx).isPresent();
         assertThat(tieStartIdx.get().selectedTables()).containsExactly(e1, e2);
+    }
+
+    @Test
+    @DisplayName("Validates fullTableThresholdBytes slack calculation and exact compactableLimit boundaries")
+    void testFullTableThresholdAndBaseGenerationBoundary() {
+        // target = 32_768 -> slack = 32768 / 8 = 4096 (< 3 * 4096 = 12288) -> compactableLimit = 28_672
+        SizeTieredCompactionPlanner planner32k = new SizeTieredCompactionPlanner(
+                2, 4, 32_768L, 1024L, 0.5, 1.5);
+        TableHandle atLimit = stubTable(1L, 1L, 10L, 5L, 28_672L);
+        TableHandle underLimit1 = stubTable(2L, 11L, 20L, 5L, 28_671L);
+        TableHandle underLimit2 = stubTable(3L, 21L, 30L, 5L, 28_671L);
+
+        // With 1 atLimit (excluded) and 1 underLimit (< 2), plan is empty
+        assertThat(planner32k.plan(List.of(atLimit, underLimit1))).isEmpty();
+        // With atLimit + 2 underLimit in same size bucket, bucket filters out atLimit and compacts [underLimit1, underLimit2]
+        Optional<CompactionPlan> filteredBucket = planner32k.plan(List.of(atLimit, underLimit1, underLimit2));
+        assertThat(filteredBucket).isPresent();
+        assertThat(filteredBucket.get().selectedTables()).containsExactly(underLimit1, underLimit2);
+        assertThat(filteredBucket.get().includesBaseGeneration()).isFalse();
+
+        // Exact boundary targetFileSizeBytes == 2 * 4096 (8192): no slack, compactableLimit == 8192
+        SizeTieredCompactionPlanner planner8k = new SizeTieredCompactionPlanner(
+                2, 4, 8192L, 1024L, 0.5, 1.5);
+        assertThat(planner8k.plan(List.of(
+                stubTable(10L, 1L, 10L, 5L, 8191L),
+                stubTable(11L, 11L, 20L, 5L, 8191L)
+        ))).isPresent();
+        assertThat(planner8k.plan(List.of(
+                stubTable(10L, 1L, 10L, 5L, 8192L),
+                stubTable(11L, 11L, 20L, 5L, 8192L)
+        ))).isEmpty();
+
+        // Base generation overlap equality: uncompacted live table with minSequence == maxSelectedMaxSeq -> includesBase=false
+        SizeTieredCompactionPlanner planner = new SizeTieredCompactionPlanner(2, 4, 512L * 1024, 1024L, 0.5, 1.5);
+        TableHandle oldHuge = stubTable(1L, 10L, 10L, 100L, 200_000L);
+        TableHandle s1 = stubTable(2L, 10L, 10L, 5L, 10_000L);
+        TableHandle s2 = stubTable(3L, 11L, 20L, 5L, 10_000L);
+        Optional<CompactionPlan> eqSeqPlan = planner.plan(List.of(oldHuge, s1, s2));
+        assertThat(eqSeqPlan).isPresent();
+        assertThat(eqSeqPlan.get().selectedTables()).containsExactly(s1, s2);
+        assertThat(eqSeqPlan.get().includesBaseGeneration()).isFalse();
     }
 
     private static InternalRecord put(String key, String val, long seq) {
@@ -343,5 +401,53 @@ class SizeTieredCompactionPlannerTest {
 
         @Override
         public void close() {}
+    }
+
+    @Test
+    @DisplayName("Validates bucket ratio edges, exact belongsToBucket bounds, and maxTablesPerTier cap")
+    void testSizeTieredRatioAndBucketExactBoundaries() {
+        // Exact invalid ratio boundaries: 0.0, NaN, POSITIVE_INFINITY
+        assertThatThrownBy(() -> new SizeTieredCompactionPlanner(2, 4, 4096L, 1024L, 0.0, 1.5))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SizeTieredCompactionPlanner(2, 4, 4096L, 1024L, Double.NaN, 1.5))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SizeTieredCompactionPlanner(2, 4, 4096L, 1024L, 0.5, Double.NaN))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SizeTieredCompactionPlanner(2, 4, 4096L, 1024L, 0.5, Double.POSITIVE_INFINITY))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Valid near-edge ratios work; strict ratio (0.8..1.2) isolates minThresholdBytes <= boundary
+        SizeTieredCompactionPlanner strictPlanner = new SizeTieredCompactionPlanner(
+                2, 3, 500_000L, 1000L, 0.8, 1.2);
+        TableHandle tiny = stubTable(1L, 1L, 5L, 5L, 100L);
+        TableHandle atMin = stubTable(2L, 6L, 10L, 5L, 1000L);
+        // tiny (100) + atMin (1000): both <= 1000 -> same bucket; reversed: atMin (1000) + tiny (100) -> same bucket
+        assertThat(strictPlanner.buildContiguousSizeBuckets(List.of(tiny, atMin))).hasSize(1);
+        assertThat(strictPlanner.buildContiguousSizeBuckets(List.of(atMin, tiny))).hasSize(1);
+
+        SizeTieredCompactionPlanner planner = new SizeTieredCompactionPlanner(
+                2, 3, 500_000L, 400L, 0.5, 1.5);
+
+        // avg = 2000 -> low = 1000.0 (stays in bucket), high = 3000.0 (stays in bucket); 999 and 3001 split bucket
+        TableHandle mid = stubTable(3L, 11L, 15L, 5L, 2000L);
+        TableHandle atLow = stubTable(4L, 16L, 20L, 5L, 1000L);
+        TableHandle belowLow = stubTable(5L, 21L, 25L, 5L, 999L);
+        TableHandle atHigh = stubTable(6L, 26L, 30L, 5L, 3000L);
+        TableHandle aboveHigh = stubTable(7L, 31L, 35L, 5L, 3001L);
+        assertThat(planner.buildContiguousSizeBuckets(List.of(mid, atLow))).hasSize(1);
+        assertThat(planner.buildContiguousSizeBuckets(List.of(mid, belowLow))).hasSize(2);
+        assertThat(planner.buildContiguousSizeBuckets(List.of(mid, atHigh))).hasSize(1);
+        assertThat(planner.buildContiguousSizeBuckets(List.of(mid, aboveHigh))).hasSize(2);
+
+        // Bucket larger than maxTablesPerTier=3 splits into buckets of <= 3 and caps plan selection at 3
+        TableHandle c1 = stubTable(10L, 1L, 10L, 5L, 10_000L);
+        TableHandle c2 = stubTable(11L, 11L, 20L, 5L, 10_000L);
+        TableHandle c3 = stubTable(12L, 21L, 30L, 5L, 10_000L);
+        TableHandle c4 = stubTable(13L, 31L, 40L, 5L, 10_000L);
+        assertThat(planner.buildContiguousSizeBuckets(List.of(c1, c2, c3, c4))).hasSize(2);
+        Optional<CompactionPlan> capped = planner.plan(List.of(c1, c2, c3, c4));
+        assertThat(capped).isPresent();
+        assertThat(capped.get().selectedTables()).containsExactly(c1, c2, c3);
+        assertThat(capped.get().includesBaseGeneration()).isTrue();
     }
 }

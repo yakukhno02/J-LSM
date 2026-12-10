@@ -188,4 +188,85 @@ class SparseIndexTest {
                     assertThat(e.getMessage()).contains("Sparse index CRC32 mismatch");
                 });
     }
+
+    @Test
+    @DisplayName("Kills boundaries in findFirstPossibleBlockIndex and SparseIndex.decode")
+    void testFindFirstPossibleBlockIndexAndDecodeBoundaries() throws Exception {
+        io.jlsm.internal.model.ByteKey kA = io.jlsm.internal.model.ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
+        io.jlsm.internal.model.ByteKey kB = io.jlsm.internal.model.ByteKey.copyOf("b".getBytes(StandardCharsets.UTF_8));
+        io.jlsm.internal.model.ByteKey kC = io.jlsm.internal.model.ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8));
+        io.jlsm.internal.model.ByteKey kD = io.jlsm.internal.model.ByteKey.copyOf("d".getBytes(StandardCharsets.UTF_8));
+
+        List<BlockMeta> blocks = List.of(
+                new BlockMeta(32L, 4096, kB.bytes()),
+                new BlockMeta(4128L, 4096, kD.bytes())
+        );
+        // candidate == -1 -> -1
+        assertThat(SparseIndex.findFirstPossibleBlockIndex(kA, blocks)).isEqualTo(-1);
+        // candidate == 0 AND firstKey == key -> stays 0 (must NOT step back to -1)
+        assertThat(SparseIndex.findFirstPossibleBlockIndex(kB, blocks)).isEqualTo(0);
+        // candidate == 0 AND firstKey != key -> returns 0
+        assertThat(SparseIndex.findFirstPossibleBlockIndex(kC, blocks)).isEqualTo(0);
+
+        // Decode from non-zero buffer position (startPos != 0) with 2 blocks including empty firstKeyLen == 0
+        byte[] twoBlocks = SparseIndex.encode(List.of(
+                new BlockMeta(32L, 4096, new byte[0]),
+                new BlockMeta(4128L, 4096, "z".getBytes(StandardCharsets.UTF_8))
+        ));
+        byte[] padded = new byte[12 + twoBlocks.length];
+        System.arraycopy(twoBlocks, 0, padded, 12, twoBlocks.length);
+        ByteBuffer offsetBuf = ByteBuffer.wrap(padded).order(ByteOrder.BIG_ENDIAN);
+        offsetBuf.position(12);
+        SparseIndex decodedOffset = SparseIndex.decode(offsetBuf);
+        assertThat(decodedOffset.blocks()).hasSize(2);
+        assertThat(decodedOffset.blocks().get(0).firstKey()).isEmpty();
+        assertThat(decodedOffset.blocks().get(1).firstKey()).isEqualTo("z".getBytes(StandardCharsets.UTF_8));
+
+        // Exact blockCount*16 == remaining - 8 boundary (1 block, 0-length key -> 24 bytes total)
+        byte[] zeroKeyIndex = SparseIndex.encode(List.of(new BlockMeta(32L, 4096, new byte[0])));
+        assertThat(zeroKeyIndex).hasSize(24);
+        assertThat(SparseIndex.decode(ByteBuffer.wrap(zeroKeyIndex)).blocks()).hasSize(1);
+
+        // blockCount = 2 in 24 bytes fails at blockCount*16 > remaining-8
+        byte[] tooManyBlocks = zeroKeyIndex.clone();
+        ByteBuffer.wrap(tooManyBlocks).order(ByteOrder.BIG_ENDIAN).putInt(0, 2);
+        assertThatThrownBy(() -> SparseIndex.decode(ByteBuffer.wrap(tooManyBlocks)))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Truncated 2nd block metadata entry (15 bytes left for block 1 before 4B CRC)
+        ByteBuffer truncBlock1 = ByteBuffer.allocate(12 + 4 + 17 + 15 + 4).order(ByteOrder.BIG_ENDIAN);
+        truncBlock1.position(12);
+        truncBlock1.putInt(2); // blockCount = 2, remaining-8 = 32 == 2*16 so passes blockCount guard!
+        truncBlock1.putLong(32L);
+        truncBlock1.putInt(4096);
+        truncBlock1.putInt(1); // firstKeyLen = 1 for block 0
+        truncBlock1.put((byte) 'a');
+        // Only 15 bytes before trailing 4-byte CRC -> fails on block 1 header scan
+        truncBlock1.position(12);
+        assertThatThrownBy(() -> SparseIndex.decode(truncBlock1))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Invalid firstKeyLen > remaining in dry-scan
+        ByteBuffer badKeyLen = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN);
+        badKeyLen.putInt(1);
+        badKeyLen.putLong(32L);
+        badKeyLen.putInt(4096);
+        badKeyLen.putInt(100);
+        assertThatThrownBy(() -> SparseIndex.decode(ByteBuffer.wrap(badKeyLen.array())))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+
+        // Valid CRC over negative blockOffset (-1) and zero blockSize (0) -> decode bounds check fails
+        for (int mode = 0; mode < 2; mode++) {
+            ByteBuffer invalidMeta = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN);
+            invalidMeta.putInt(1);
+            invalidMeta.putLong(mode == 0 ? -1L : 32L);
+            invalidMeta.putInt(mode == 0 ? 4096 : 0);
+            invalidMeta.putInt(0);
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            crc.update(invalidMeta.array(), 0, 20);
+            invalidMeta.putInt((int) crc.getValue());
+            assertThatThrownBy(() -> SparseIndex.decode(ByteBuffer.wrap(invalidMeta.array())))
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
+        }
+    }
 }

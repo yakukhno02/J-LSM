@@ -383,7 +383,7 @@ class DefaultManifestStoreTest {
     }
 
     @Test
-    @DisplayName("WalList rejects duplicate IDs and multiple unsealed WALs and supports state transitions")
+    @DisplayName("WalList rejects duplicate IDs and multiple unsealed WALs and supports full catalog transitions")
     void testWalListInvariants() {
         assertThatThrownBy(() -> WalList.of(List.of(new WalMeta(1L, true), new WalMeta(1L, false))))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -393,9 +393,44 @@ class DefaultManifestStoreTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("at most one unsealed");
 
+        WalList empty = WalList.empty();
+        assertThat(WalList.of(List.of())).isSameAs(empty);
+        assertThat(empty.isEmpty()).isTrue();
+        assertThat(empty.size()).isZero();
+        assertThat(empty.activeId()).isEmpty();
+        assertThatThrownBy(empty::requireActiveId)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("No unsealed active WAL");
+        assertThat(empty.withoutIds(Set.of(1L))).isSameAs(empty);
+
+        WalList sealedOnly = WalList.of(List.of(new WalMeta(1L, true)));
+        assertThat(sealedOnly.isEmpty()).isFalse();
+        assertThat(sealedOnly.size()).isEqualTo(1);
+        assertThat(sealedOnly.activeId()).isEmpty();
+        assertThatThrownBy(sealedOnly::requireActiveId).isInstanceOf(IllegalStateException.class);
+        assertThat(sealedOnly.sealAndAdd(2L).entries())
+                .containsExactly(new WalMeta(1L, true), new WalMeta(2L, false));
+
         WalList list = WalList.empty().sealAndAdd(1L).sealAndAdd(2L);
         assertThat(list.entries()).containsExactly(new WalMeta(1L, true), new WalMeta(2L, false));
+        assertThat(list.size()).isEqualTo(2);
+        assertThat(list.isEmpty()).isFalse();
+        assertThat(list.activeId()).hasValue(2L);
         assertThat(list.requireActiveId()).isEqualTo(2L);
+
+        assertThatThrownBy(() -> list.sealAndAdd(1L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already exists");
+
+        assertThat(list.withoutIds(Set.of())).isSameAs(list);
         assertThat(list.withoutIds(Set.of(1L)).entries()).containsExactly(new WalMeta(2L, false));
+        assertThat(list.withoutIds(Set.of(1L, 2L))).isSameAs(WalList.empty());
+
+        WalList equalList = WalList.of(List.of(new WalMeta(1L, true), new WalMeta(2L, false)));
+        assertThat(list).isEqualTo(equalList);
+        assertThat(list.hashCode()).isEqualTo(equalList.hashCode());
+        assertThat(list).isNotEqualTo(sealedOnly);
+        assertThat(list.equals("not a WalList")).isFalse();
+        assertThat(list.toString()).contains("walId=1").contains("walId=2");
     }
 }
