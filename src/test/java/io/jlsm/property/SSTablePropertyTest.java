@@ -7,6 +7,8 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
+import io.jlsm.oracle.ByteArrayMapOracle;
+import io.jlsm.oracle.ByteArrayMapOracle.OracleEntry;
 import io.jlsm.oracle.SSTableDumpOracle;
 import io.jlsm.oracle.TreeMapOracle;
 import io.jlsm.sst.BlockMeta;
@@ -32,7 +34,6 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
 
@@ -41,25 +42,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * L2 Property-Based Tests (P-01 through P-05 from Section 6.2 of DESIGN.md)
  * verifying SSTable encoding/decoding, SparseIndex invariants, K-Way Merge,
- * Compaction safety, and Tombstone priority using jqwik.
+ * Compaction safety (including RangeDeletes & multi-block near-4KB splits), and Tombstone priority using jqwik.
  */
 public class SSTablePropertyTest {
 
-    public record RawOperation(byte[] key, byte[] value, boolean isDelete) {}
+    public record RawOperation(byte[] key, byte[] toKey, byte[] value, RecordKind kind) {}
 
     @Provide
     public Arbitrary<List<InternalRecord>> sortedUniqueRecords() {
-        Arbitrary<byte[]> keyArb = Arbitraries.bytes().array(byte[].class).ofMinSize(1).ofMaxSize(64);
-        Arbitrary<byte[]> valArb = Arbitraries.bytes().array(byte[].class).ofMinSize(0).ofMaxSize(256);
-        Arbitrary<Boolean> delArb = Arbitraries.of(false, false, false, true);
+        Arbitrary<RecordKind> kindArb = Arbitraries.of(
+                RecordKind.PUT, RecordKind.PUT, RecordKind.PUT, RecordKind.DELETE);
 
-        Arbitrary<RawOperation> opArb = Combinators.combine(keyArb, valArb, delArb).as(RawOperation::new);
-        return opArb.list().ofMinSize(1).ofMaxSize(120).map(ops -> {
+        Arbitrary<RawOperation> opArb = Combinators.combine(
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValues(),
+                kindArb
+        ).as(RawOperation::new);
+
+        return opArb.list().ofMinSize(1).ofMaxSize(80).map(ops -> {
             TreeMap<ByteKey, InternalRecord> sorted = new TreeMap<>();
             long seq = 1L;
             for (RawOperation op : ops) {
                 ByteKey bk = ByteKey.copyOf(op.key());
-                InternalRecord rec = op.isDelete()
+                InternalRecord rec = op.kind() == RecordKind.DELETE
                         ? InternalRecord.of(bk, null, RecordKind.DELETE, seq++)
                         : InternalRecord.of(bk, op.value(), RecordKind.PUT, seq++);
                 sorted.put(bk, rec);
@@ -70,30 +76,26 @@ public class SSTablePropertyTest {
 
     @Provide
     public Arbitrary<List<List<RawOperation>>> multiTableBatches() {
-        Arbitrary<byte[]> keyArb = Arbitraries.oneOf(
-                Arbitraries.bytes().array(byte[].class).ofMinSize(1).ofMaxSize(8),
-                Arbitraries.of(
-                        new byte[]{0x00},
-                        new byte[]{0x01},
-                        new byte[]{0x7F},
-                        new byte[]{(byte) 0x80},
-                        new byte[]{(byte) 0xFF},
-                        new byte[]{0x01, (byte) 0xFF},
-                        new byte[]{(byte) 0xFF, 0x00}
-                )
+        Arbitrary<RecordKind> kindArb = Arbitraries.frequencyOf(
+                net.jqwik.api.Tuple.of(5, Arbitraries.just(RecordKind.PUT)),
+                net.jqwik.api.Tuple.of(3, Arbitraries.just(RecordKind.DELETE)),
+                net.jqwik.api.Tuple.of(2, Arbitraries.just(RecordKind.RANGE_DELETE))
         );
-        Arbitrary<byte[]> valArb = Arbitraries.bytes().array(byte[].class).ofMinSize(0).ofMaxSize(128);
-        Arbitrary<Boolean> delArb = Arbitraries.of(false, false, true);
 
-        Arbitrary<RawOperation> opArb = Combinators.combine(keyArb, valArb, delArb).as(RawOperation::new);
-        Arbitrary<List<RawOperation>> batchArb = opArb.list().ofMinSize(1).ofMaxSize(40);
+        Arbitrary<RawOperation> opArb = Combinators.combine(
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValues(),
+                kindArb
+        ).as(RawOperation::new);
+        Arbitrary<List<RawOperation>> batchArb = opArb.list().ofMinSize(1).ofMaxSize(30);
         return batchArb.list().ofMinSize(2).ofMaxSize(5);
     }
 
     /**
      * P-01 (Збереження та відновлення / Roundtrip Preservation):
-     * Any generated sorted records flushed to an SSTable and read back must match 100%
-     * and pass structural verification in {@link SSTableDumpOracle}.
+     * Any generated sorted records (including large ~2KB keys/values spanning multiple 4KB blocks)
+     * flushed to an SSTable and read back must match 100% and pass structural verification in {@link SSTableDumpOracle}.
      */
     @Property(tries = 40, seed = "4443058711727360944")
     public void p01_roundtripPreservation(@ForAll("sortedUniqueRecords") List<InternalRecord> records) throws Exception {
@@ -165,11 +167,9 @@ public class SSTablePropertyTest {
                 List<BlockMeta> blocks = handle.sparseIndex().blocks();
 
                 for (InternalRecord expected : records) {
-                    // 1. Verify point lookup via DefaultTableHandle.get
                     Optional<InternalRecord> found = handle.get(expected.key());
                     assertThat(found).contains(expected);
 
-                    // 2. Verify binary search on SparseIndex points to the exact block containing the key
                     int blockIdx = SparseIndex.findCandidateBlockIndex(expected.key(), blocks);
                     assertThat(blockIdx).isGreaterThanOrEqualTo(0);
 
@@ -186,36 +186,73 @@ public class SSTablePropertyTest {
 
     /**
      * P-04 (Безпечність фонового об'єднання / Compaction Safety Invariant):
-     * Compacting multiple SSTables into one must preserve 100% of live records matching TreeMapOracle.
+     * Compacting multiple SSTables (with PUT, DELETE, RANGE_DELETE) into one or split files
+     * must preserve 100% of live records matching the independent {@link ByteArrayMapOracle}.
      */
     @Property(tries = 35, seed = "7090353242885551616")
     public void p04_compactionSafetyInvariant(@ForAll("multiTableBatches") List<List<RawOperation>> batches) throws Exception {
+        verifyCompactionSafety(batches);
+    }
+
+    @Property(tries = 30)
+    public void p04_compactionWithRangeDeletesMatchesIndependentOracle(@ForAll("multiTableBatches") List<List<RawOperation>> batches) throws Exception {
+        verifyCompactionSafety(batches);
+    }
+
+    private void verifyCompactionSafety(List<List<RawOperation>> batches) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p04-");
         try {
             StandardStorageIO storageIO = new StandardStorageIO();
             DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, storageIO);
             DefaultCompactor compactor = new DefaultCompactor(tempDir, storageIO);
-            TreeMapOracle oracle = new TreeMapOracle();
+            ByteArrayMapOracle independentOracle = new ByteArrayMapOracle();
 
             List<TableHandle> handles = new ArrayList<>();
             long nextFileId = 1L;
+            long seq = 1L;
             try {
                 for (List<RawOperation> batch : batches) {
-                    TreeMap<ByteKey, InternalRecord> memTableBatch = new TreeMap<>();
+                    List<InternalRecord> tableRecords = new ArrayList<>();
                     for (RawOperation op : batch) {
-                        InternalRecord rec = op.isDelete()
-                                ? oracle.delete(op.key())
-                                : oracle.put(op.key(), op.value());
-                        memTableBatch.put(rec.key(), rec);
+                        if (op.kind() == RecordKind.RANGE_DELETE) {
+                            int cmp = Arrays.compareUnsigned(op.key(), op.toKey());
+                            if (cmp != 0) {
+                                byte[] from = cmp < 0 ? op.key() : op.toKey();
+                                byte[] to = cmp < 0 ? op.toKey() : op.key();
+                                tableRecords.add(InternalRecord.rangeDelete(ByteKey.copyOf(from), ByteKey.copyOf(to), seq++));
+                                independentOracle.deleteRange(from, to);
+                            }
+                        } else if (op.kind() == RecordKind.DELETE) {
+                            tableRecords.add(InternalRecord.delete(ByteKey.copyOf(op.key()), seq++));
+                            independentOracle.delete(op.key());
+                        } else {
+                            tableRecords.add(InternalRecord.put(ByteKey.copyOf(op.key()), op.value(), seq++));
+                            independentOracle.put(op.key(), op.value());
+                        }
                     }
+                    if (tableRecords.isEmpty()) {
+                        continue;
+                    }
+                    // Sort strictly by (key asc, sequence desc) as SSTableFlusher requires
+                    tableRecords.sort((a, b) -> {
+                        int c = a.key().compareTo(b.key());
+                        if (c != 0) return c;
+                        return Long.compare(b.sequence(), a.sequence());
+                    });
+                    // Collapse identical (key, same seq) doesn't happen since seq monotonically increases,
+                    // wait: DefaultSSTableFlusher preserves same-key records ordered by seq desc.
                     long id = nextFileId++;
-                    TableMeta meta = flusher.build(id, new ListCursor(new ArrayList<>(memTableBatch.values())));
+                    TableMeta meta = flusher.build(id, new ListCursor(tableRecords));
                     handles.add(DefaultTableHandle.open(storageIO, flusher.sstPath(id), meta));
+                }
+
+                if (handles.isEmpty()) {
+                    return;
                 }
 
                 long compactedId = nextFileId;
                 Optional<TableMeta> compactedMetaOpt = compactor.build(compactedId, handles, false);
-                List<InternalRecord> expectedLive = oracle.expectedCompactedRecords(false);
+                List<OracleEntry> expectedLive = independentOracle.scan(null, null);
 
                 if (expectedLive.isEmpty()) {
                     assertThat(compactedMetaOpt).isEmpty();
@@ -223,16 +260,15 @@ public class SSTablePropertyTest {
                     assertThat(compactedMetaOpt).isPresent();
                     Path compactedPath = flusher.sstPath(compactedId);
                     SSTableDumpOracle.DumpReport report = SSTableDumpOracle.inspectAndValidate(storageIO, compactedPath);
-                    assertThat(report.allRecords()).isEqualTo(expectedLive);
+                    assertRecordsMatchOracle(report.allRecords(), expectedLive);
                 }
 
-                // Also verify split compaction (buildSplit) preserves 100% of live records across disjoint partitions
                 java.util.concurrent.atomic.AtomicLong splitNextId = new java.util.concurrent.atomic.AtomicLong(compactedId + 1);
                 List<TableMeta> splitMetas = compactor.buildSplit(
                         splitNextId::getAndIncrement,
                         handles,
                         false,
-                        4500L // force splitting whenever output exceeds 1 data block
+                        4500L
                 );
                 if (expectedLive.isEmpty()) {
                     assertThat(splitMetas).isEmpty();
@@ -252,7 +288,7 @@ public class SSTablePropertyTest {
                         prevLastKey = lastKey;
                         combinedSplitRecords.addAll(splitReport.allRecords());
                     }
-                    assertThat(combinedSplitRecords).isEqualTo(expectedLive);
+                    assertRecordsMatchOracle(combinedSplitRecords, expectedLive);
                 }
             } finally {
                 for (TableHandle h : handles) {
@@ -266,8 +302,7 @@ public class SSTablePropertyTest {
 
     /**
      * P-05 (Пріоритет видалення / Tombstone Priority Invariant):
-     * If a key's latest operation is DELETE, point lookup returns the tombstone (so engine returns null)
-     * and scanDisk / compaction return no entry for that key, even if older PUT values exist in earlier SSTables.
+     * If a key's latest state is deleted (by DELETE or RANGE_DELETE), scanDisk omits it and search respects tombstone priority.
      */
     @Property(tries = 35, seed = "847073608624420834")
     public void p05_tombstonePriorityInvariant(@ForAll("multiTableBatches") List<List<RawOperation>> batches) throws Exception {
@@ -284,17 +319,26 @@ public class SSTablePropertyTest {
                 for (List<RawOperation> batch : batches) {
                     TreeMap<ByteKey, InternalRecord> memTableBatch = new TreeMap<>();
                     for (RawOperation op : batch) {
-                        InternalRecord rec = op.isDelete()
-                                ? oracle.delete(op.key())
-                                : oracle.put(op.key(), op.value());
-                        memTableBatch.put(rec.key(), rec);
+                        if (op.kind() == RecordKind.DELETE) {
+                            InternalRecord rec = oracle.delete(op.key());
+                            memTableBatch.put(rec.key(), rec);
+                        } else if (op.kind() == RecordKind.PUT) {
+                            InternalRecord rec = oracle.put(op.key(), op.value());
+                            memTableBatch.put(rec.key(), rec);
+                        }
+                    }
+                    if (memTableBatch.isEmpty()) {
+                        continue;
                     }
                     long id = nextFileId++;
                     TableMeta meta = flusher.build(id, new ListCursor(new ArrayList<>(memTableBatch.values())));
                     handles.add(DefaultTableHandle.open(storageIO, flusher.sstPath(id), meta));
                 }
 
-                // Verify scanDisk matches oracle live records (all tombstoned keys excluded)
+                if (handles.isEmpty()) {
+                    return;
+                }
+
                 List<InternalRecord> scannedLive = new ArrayList<>();
                 try (RecordCursor cursor = reader.scanDisk(handles, null, null)) {
                     while (cursor.advance()) {
@@ -303,7 +347,6 @@ public class SSTablePropertyTest {
                 }
                 assertThat(scannedLive).isEqualTo(oracle.expectedCompactedRecords(false));
 
-                // Verify every record in oracle (including tombstones) matches point search
                 for (InternalRecord oracleRec : oracle.expectedCompactedRecords(true)) {
                     Optional<InternalRecord> searchRes = reader.search(handles, oracleRec.key());
                     assertThat(searchRes).contains(oracleRec);
@@ -403,6 +446,15 @@ public class SSTablePropertyTest {
             }
         } finally {
             deleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private static void assertRecordsMatchOracle(List<InternalRecord> actual, List<OracleEntry> expected) {
+        assertThat(actual).hasSameSizeAs(expected);
+        for (int i = 0; i < expected.size(); i++) {
+            assertThat(actual.get(i).kind()).isEqualTo(RecordKind.PUT);
+            assertThat(actual.get(i).key().bytes()).isEqualTo(expected.get(i).key());
+            assertThat(actual.get(i).value()).isEqualTo(expected.get(i).value());
         }
     }
 

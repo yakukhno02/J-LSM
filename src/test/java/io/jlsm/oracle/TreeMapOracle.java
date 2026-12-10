@@ -30,6 +30,21 @@ public final class TreeMapOracle {
         return apply(InternalRecord.of(ByteKey.copyOf(key), null, RecordKind.DELETE, ++nextSequence));
     }
 
+    public void deleteRange(byte[] fromKey, byte[] toKey) {
+        Objects.requireNonNull(fromKey, "fromKey cannot be null");
+        Objects.requireNonNull(toKey, "toKey cannot be null");
+        ByteKey from = ByteKey.copyOf(fromKey);
+        ByteKey to = ByteKey.copyOf(toKey);
+        if (from.compareTo(to) >= 0) {
+            throw new IllegalArgumentException("fromKey must be strictly smaller than toKey");
+        }
+        long seq = ++nextSequence;
+        List<ByteKey> covered = new ArrayList<>(state.subMap(from, true, to, false).keySet());
+        for (ByteKey k : covered) {
+            state.put(k, InternalRecord.of(k, null, RecordKind.DELETE, seq));
+        }
+    }
+
     // Overwrites only if the new record has a higher or equal sequence number
     public InternalRecord apply(InternalRecord record) {
         Objects.requireNonNull(record, "record cannot be null");

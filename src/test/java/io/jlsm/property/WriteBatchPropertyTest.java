@@ -6,8 +6,8 @@ import io.jlsm.api.DurabilityMode;
 import io.jlsm.api.Entry;
 import io.jlsm.api.KVDatabase;
 import io.jlsm.api.WriteBatch;
-import io.jlsm.internal.model.ByteKey;
-import io.jlsm.oracle.TreeMapOracle;
+import io.jlsm.oracle.ByteArrayMapOracle;
+import io.jlsm.oracle.ByteArrayMapOracle.OracleEntry;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
@@ -28,25 +28,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class WriteBatchPropertyTest {
 
-    public record BatchItem(boolean isDelete, byte[] key, byte[] value) {}
+    public enum ItemKind { PUT, DELETE, DELETE_RANGE }
+
+    public record BatchItem(ItemKind kind, byte[] key, byte[] toKey, byte[] value) {}
 
     @Provide
     public Arbitrary<BatchItem> batchItems() {
-        Arbitrary<byte[]> keys = Arbitraries.strings()
-                .alpha()
-                .ofMinLength(1)
-                .ofMaxLength(16)
-                .map(s -> s.getBytes(StandardCharsets.UTF_8));
+        Arbitrary<ItemKind> kindArb = Arbitraries.frequencyOf(
+                net.jqwik.api.Tuple.of(5, Arbitraries.just(ItemKind.PUT)),
+                net.jqwik.api.Tuple.of(3, Arbitraries.just(ItemKind.DELETE)),
+                net.jqwik.api.Tuple.of(2, Arbitraries.just(ItemKind.DELETE_RANGE))
+        );
 
-        Arbitrary<byte[]> values = Arbitraries.strings()
-                .alpha()
-                .ofMinLength(0)
-                .ofMaxLength(32)
-                .map(s -> s.getBytes(StandardCharsets.UTF_8));
-
-        Arbitrary<Boolean> isDelete = Arbitraries.of(true, false);
-
-        return Combinators.combine(isDelete, keys, values).as(BatchItem::new);
+        return Combinators.combine(
+                kindArb,
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValidKeys(),
+                PropertyGenerators.weightedValues()
+        ).as(BatchItem::new);
     }
 
     @Provide
@@ -61,48 +60,86 @@ public class WriteBatchPropertyTest {
     }
 
     @Property(tries = 25, seed = "7484429180056379034")
-    void p06BatchExecutionEquivalenceWithOracle(@ForAll("batchWorkloads") List<List<BatchItem>> workload) throws Exception {
+    void p06BatchExecutionEquivalenceRegressionSeed(@ForAll("batchWorkloads") List<List<BatchItem>> workload) throws Exception {
+        runBatchExecutionCheck(workload);
+    }
+
+    @Property(tries = 35)
+    void p06BatchExecutionEquivalenceWithRangeDeleteAndReopen(@ForAll("batchWorkloads") List<List<BatchItem>> workload) throws Exception {
+        runBatchExecutionCheck(workload);
+    }
+
+    private void runBatchExecutionCheck(List<List<BatchItem>> workload) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-batch-prop-");
-        DatabaseOptions options = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
-        TreeMapOracle oracle = new TreeMapOracle();
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(4096L);
+        ByteArrayMapOracle oracle = new ByteArrayMapOracle();
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
+        try {
             List<byte[]> allKeys = new ArrayList<>();
-
-            for (List<BatchItem> batchData : workload) {
-                try (WriteBatch batch = WriteBatch.create()) {
-                    for (BatchItem item : batchData) {
-                        allKeys.add(item.key());
-                        if (item.isDelete()) {
-                            batch.delete(item.key());
-                            oracle.delete(item.key());
-                        } else {
-                            batch.put(item.key(), item.value());
-                            oracle.put(item.key(), item.value());
+            try (KVDatabase db = KVDatabase.open(tempDir, options)) {
+                for (List<BatchItem> batchData : workload) {
+                    try (WriteBatch batch = WriteBatch.create()) {
+                        int ops = 0;
+                        for (BatchItem item : batchData) {
+                            allKeys.add(item.key());
+                            switch (item.kind()) {
+                                case PUT -> {
+                                    batch.put(item.key(), item.value());
+                                    oracle.put(item.key(), item.value());
+                                    ops++;
+                                }
+                                case DELETE -> {
+                                    batch.delete(item.key());
+                                    oracle.delete(item.key());
+                                    ops++;
+                                }
+                                case DELETE_RANGE -> {
+                                    int cmp = Arrays.compareUnsigned(item.key(), item.toKey());
+                                    byte[] from;
+                                    byte[] to;
+                                    if (cmp != 0) {
+                                        from = cmp < 0 ? item.key() : item.toKey();
+                                        to = cmp < 0 ? item.toKey() : item.key();
+                                    } else {
+                                        from = item.key();
+                                        to = Arrays.copyOf(from, from.length + 1);
+                                        to[from.length] = 0x01;
+                                    }
+                                    allKeys.add(from);
+                                    allKeys.add(to);
+                                    batch.deleteRange(from, to);
+                                    oracle.deleteRange(from, to);
+                                    ops++;
+                                }
+                            }
+                        }
+                        if (ops > 0) {
+                            db.write(batch);
                         }
                     }
-                    db.write(batch);
                 }
             }
 
-            for (byte[] key : allKeys) {
-                byte[] expected = oracle.get(key);
-                byte[] actual = db.get(key);
-                assertThat(actual).isEqualTo(expected);
-            }
-
-            List<Entry> oracleEntries = oracle.scan(null, null);
-            List<Entry> actualEntries = new ArrayList<>();
-            try (ClosableIterator<Entry> it = db.scan(null, null)) {
-                while (it.hasNext()) {
-                    actualEntries.add(it.next());
+            try (KVDatabase reopened = KVDatabase.open(tempDir, options)) {
+                for (byte[] key : allKeys) {
+                    assertThat(reopened.get(key)).isEqualTo(oracle.get(key));
                 }
-            }
 
-            assertThat(actualEntries.size()).isEqualTo(oracleEntries.size());
-            for (int i = 0; i < oracleEntries.size(); i++) {
-                assertThat(actualEntries.get(i).key()).isEqualTo(oracleEntries.get(i).key());
-                assertThat(actualEntries.get(i).value()).isEqualTo(oracleEntries.get(i).value());
+                List<OracleEntry> oracleEntries = oracle.scan(null, null);
+                List<Entry> actualEntries = new ArrayList<>();
+                try (ClosableIterator<Entry> it = reopened.scan(null, null)) {
+                    while (it.hasNext()) {
+                        actualEntries.add(it.next());
+                    }
+                }
+
+                assertThat(actualEntries.size()).isEqualTo(oracleEntries.size());
+                for (int i = 0; i < oracleEntries.size(); i++) {
+                    assertThat(actualEntries.get(i).key()).isEqualTo(oracleEntries.get(i).key());
+                    assertThat(actualEntries.get(i).value()).isEqualTo(oracleEntries.get(i).value());
+                }
             }
         } finally {
             deleteRecursively(tempDir);
@@ -118,22 +155,22 @@ public class WriteBatchPropertyTest {
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             try (WriteBatch batch = WriteBatch.create()) {
-                if (item1.isDelete()) {
-                    batch.delete(sharedKey);
-                } else {
+                if (item1.kind() == ItemKind.PUT) {
                     batch.put(sharedKey, item1.value());
+                } else {
+                    batch.delete(sharedKey);
                 }
 
-                if (item2.isDelete()) {
-                    batch.delete(sharedKey);
-                } else {
+                if (item2.kind() == ItemKind.PUT) {
                     batch.put(sharedKey, item2.value());
+                } else {
+                    batch.delete(sharedKey);
                 }
 
                 db.write(batch);
             }
 
-            byte[] expected = item2.isDelete() ? null : item2.value();
+            byte[] expected = item2.kind() == ItemKind.PUT ? item2.value() : null;
             assertThat(db.get(sharedKey)).isEqualTo(expected);
         } finally {
             deleteRecursively(tempDir);
@@ -177,10 +214,12 @@ public class WriteBatchPropertyTest {
                             .forEach(p -> {
                                 try {
                                     Files.deleteIfExists(p);
-                                } catch (IOException ignored) {}
+                                } catch (IOException ignored) {
+                                }
                             });
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (IOException ignored) {
+        }
     }
 }

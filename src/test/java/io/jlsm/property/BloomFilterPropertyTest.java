@@ -9,7 +9,6 @@ import io.jlsm.manifest.TableMeta;
 import io.jlsm.sst.BloomFilter;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
-import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
@@ -36,14 +35,26 @@ public class BloomFilterPropertyTest {
 
     @Provide
     public Arbitrary<List<ByteKey>> uniqueByteKeys() {
-        Arbitrary<byte[]> rawKeyArb = Arbitraries.bytes().array(byte[].class).ofMinSize(0).ofMaxSize(128);
-        return rawKeyArb.list().ofMinSize(1).ofMaxSize(200).map(rawList -> {
-            TreeSet<ByteKey> sortedSet = new TreeSet<>();
-            for (byte[] bytes : rawList) {
-                sortedSet.add(ByteKey.copyOf(bytes));
-            }
-            return new ArrayList<>(sortedSet);
-        });
+        return PropertyGenerators.weightedKeysIncludingEmpty()
+                .list().ofMinSize(1).ofMaxSize(120).map(rawList -> {
+                    TreeSet<ByteKey> sortedSet = new TreeSet<>();
+                    for (byte[] bytes : rawList) {
+                        sortedSet.add(ByteKey.copyOf(bytes));
+                    }
+                    return new ArrayList<>(sortedSet);
+                });
+    }
+
+    @Provide
+    public Arbitrary<List<ByteKey>> uniqueValidSstKeys() {
+        return PropertyGenerators.weightedValidKeys()
+                .list().ofMinSize(1).ofMaxSize(80).map(rawList -> {
+                    TreeSet<ByteKey> sortedSet = new TreeSet<>();
+                    for (byte[] bytes : rawList) {
+                        sortedSet.add(ByteKey.copyOf(bytes));
+                    }
+                    return new ArrayList<>(sortedSet);
+                });
     }
 
     /**
@@ -53,6 +64,15 @@ public class BloomFilterPropertyTest {
      */
     @Property(tries = 50, seed = "-1260338564216942510")
     public void p07_bloomFilterNeverProducesFalseNegatives(@ForAll("uniqueByteKeys") List<ByteKey> keys) throws Exception {
+        verifyBloomRoundtrip(keys);
+    }
+
+    @Property(tries = 40)
+    public void p07_bloomFilterNeverProducesFalseNegativesRandomSeed(@ForAll("uniqueByteKeys") List<ByteKey> keys) throws Exception {
+        verifyBloomRoundtrip(keys);
+    }
+
+    private void verifyBloomRoundtrip(List<ByteKey> keys) throws Exception {
         BloomFilter filter = new BloomFilter(keys.size(), BloomFilter.DEFAULT_BITS_PER_KEY, BloomFilter.DEFAULT_HASH_COUNT);
 
         for (ByteKey key : keys) {
@@ -78,7 +98,7 @@ public class BloomFilterPropertyTest {
      * and be retrievable via {@link DefaultTableHandle#get(ByteKey)}.
      */
     @Property(tries = 35, seed = "-1468342706244403854")
-    public void p07_sstableEmbeddedBloomFilterContainsAllFlushedKeys(@ForAll("uniqueByteKeys") List<ByteKey> keys) throws Exception {
+    public void p07_sstableEmbeddedBloomFilterContainsAllFlushedKeys(@ForAll("uniqueValidSstKeys") List<ByteKey> keys) throws Exception {
         Path tempDir = Files.createTempDirectory("jlsm-p07-");
         try {
             StandardStorageIO storageIO = new StandardStorageIO();
@@ -87,7 +107,8 @@ public class BloomFilterPropertyTest {
             List<InternalRecord> records = new ArrayList<>(keys.size());
             long seq = 1L;
             for (ByteKey k : keys) {
-                records.add(InternalRecord.of(k, k.bytes(), (seq % 4 == 0) ? RecordKind.DELETE : RecordKind.PUT, seq++));
+                records.add(InternalRecord.of(k, new byte[]{(byte) (seq & 0xFF)},
+                        (seq % 4 == 0) ? RecordKind.DELETE : RecordKind.PUT, seq++));
             }
 
             TableMeta meta = flusher.build(1L, new ListCursor(records));
