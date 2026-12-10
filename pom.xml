@@ -130,21 +130,24 @@
                         <param>io.jlsm.engine.*</param>
                     </targetClasses>
                     <excludedClasses>
+                        <!-- Interactive CLI REPL/presenter outside storage core packages -->
                         <param>io.jlsm.cli.*</param>
                     </excludedClasses>
                     <targetTests>
                         <param>io.jlsm.*</param>
                     </targetTests>
                     <excludedTestClasses>
-                        <param>io.jlsm.property.*</param>
+                        <!-- Tests spawning separate child JVMs (-Xmx heap-cap or SIGKILL) cannot be instrumented in-process by PIT -->
                         <param>io.jlsm.engine.MemoryConstraintTest*</param>
                         <param>io.jlsm.engine.CrashRecoveryKillTest*</param>
                         <param>io.jlsm.engine.WriteBatchCrashRecoveryTest*</param>
-                        <param>io.jlsm.engine.EngineConcurrencyStressTest*</param>
-                        <param>io.jlsm.engine.DifferentialOracleTest*</param>
                     </excludedTestClasses>
-                    <argLine>-Xmx512m</argLine>
-                    <threads>6</threads>
+                    <mutators>
+                        <param>STRONGER</param>
+                    </mutators>
+                    <argLine>-Xmx1024m</argLine>
+                    <threads>8</threads>
+                    <mutationUnitSize>20</mutationUnitSize>
                     <timeoutConstant>2500</timeoutConstant>
                     <outputFormats>
                         <param>HTML</param>

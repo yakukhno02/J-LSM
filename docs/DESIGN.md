@@ -256,23 +256,19 @@ public interface DiskStorageReader {
 
 #### 5.4.5 Точкове читання (get(key))
 
-Пошук виконується за принципом ранньої зупинки (Short-Circuit) у хронологічному порядку від найновіших даних до найстаріших:
+Пошук використовує єдине правило розв'язання версій `resolve(key, maxSequence)` (спільне для `DefaultStorageEngine.get` та `DefaultSnapshot.get`) і виконується без гонок із compaction:
 
-1.  **Active MemTable:** пошук у пам'яті. Якщо знайдено: якщо це Tombstone — повертається null, інакше повертається значення.
+1.  **Fast-Path у пам'яті під `stateLock`:** під утримуваним `stateLock` шукається найкраща версія (точковий запис або `RangeTombstone`) в `activeMemTable` та `immutableMemTable`. Якщо знайдений запис має `sequence > maxTableSequence`, жоден дисковий файл не може бути новішим — результат (значення або `null` для Tombstone / затінення) повертається негайно без `pin()` таблиць.
 
-2.  **Immutable MemTable:** пошук у пам'яті незмінної таблиці. Якщо знайдено — обробляється аналогічно.
+2.  **Pinning під `stateLock` та пошук на диску (`DiskStorageReader.search`):** якщо швидкий шлях не спрацював, усі живі `TableHandle` закріплюються (`pin()`) **до** звільнення `stateLock` (унеможливлює видалення таблиці фоновим compaction під час читання), після чого пошук виконується через `DiskStorageReader.search(..., best, maxSequence)`:
 
-3.  **Дискові SSTables:** пошук послідовно від найновішого SSTable до найстарішого:
+    - **Перевірка `RangeTombstone` та `maxSequence`:** таблиці пропускаються, якщо їхній `maxSequence` не може перевершити вже знайдену версію, але інтервальні надгробки таблиці перевіряються навіть при промаху фільтра Блума (щоб `RangeDelete` не було пропущено).
 
-    - **Перевірка Bloom Filter (Scope Extension Dev 2):** спочатку перевіряється бітовий фільтр Блума таблиці. Якщо фільтр повертає `false` (ключа точно немає), дискове зчитування блоку 4 КБ та бінарний пошук за індексом повністю пропускаються.
+    - **Перевірка Bloom Filter (Scope Extension Dev 2):** спочатку перевіряється бітовий фільтр Блума таблиці (`mightContain`). Якщо фільтр повертає `false`, зчитування 4 КБ блоку даних і бінарний пошук за індексом пропускаються.
 
-    - Бінарний пошук у завантаженому Sparse Index для визначення діапазону блоку `[firstKey_i <= key < firstKey_{i+1}]`.
+    - **Sparse Index + Data Block 4 КБ:** бінарний пошук у `SparseIndex` знаходить потрібний блок `[firstKey_i <= key < firstKey_{i+1}]`, зчитується 4 КБ блок і вибирається запис із найвищим `sequence <= maxSequence`.
 
-    - Зчитування з диска одного фіксованого блоку даних розміром 4 КБ за знайденим Offset.
-
-    - Пошук ключа всередині ліченого 4 КБ блоку. Якщо знайдено — повертається результат (або null для Tombstone), пошук негайно припиняється.
-
-4.  Якщо ключ не знайдено в жодному SSTable — повертається null.
+3.  Якщо запис не знайдено або перекритий точковим/діапазонним Tombstone — у блоці `finally` виконується `unpin()` закріплених таблиць і повертається `null`.
 
 #### 5.4.6 Читання діапазону (scan(fromKey, toKey))
 
@@ -290,7 +286,7 @@ public interface DiskStorageReader {
 
 #### 5.4.7 Фонове ущільнення (Compaction)
 
-Однопотоковий фоновий виконавець (`Compactor`) зливає відібрані планувальником (`DatabaseOptions.compactionStrategy()`: `SIZE_TIERED` за замовчуванням або `LEVELED`, а також явний планувальник у `DatabaseFactory.open`) файли SSTable в один чи кілька цільових файлів (`DefaultCompactor.build` / `buildSplit`) шляхом потокового K-way merge, повідомляючи планувальник через `CompactionPlanner.recordCompaction(...)` і зберігаючи рівень `TableMeta.level`. Застарілі версії ключів видаляються, а Tombstones (у т.ч. `RangeTombstone`) остаточно знищуються (`!plan.retainTombstones()`) лише тоді, коли `plan.includesBaseGeneration() == true`, тобто ущільнення охоплює базове (найстаріше) покоління без винятків.
+Однопотоковий фоновий виконавець (`Compactor`) зливає відібрані планувальником (`DatabaseOptions.compactionStrategy()`: `SIZE_TIERED` за замовчуванням або `LEVELED`, а також явний планувальник у `DatabaseFactory.open`) файли SSTable в один чи кілька цільових файлів (`DefaultCompactor.build` / `buildSplit`) шляхом потокового K-way merge, повідомляючи планувальник через `CompactionPlanner.recordCompaction(...)` і зберігаючи рівень `TableMeta.level`. У `SizeTieredCompactionPlanner` планування запускається лише за наявності достатньої кількості неповних таблиць (`< fullTableThresholdBytes()`), щоб база у стані спокою припиняла холості ущільнення, але в перевірку базового покоління передається повний список живих таблиць. Під час злиття в `DefaultMergedIterator` активні `RangeTombstone` підтримуються у відсортованому вікні (усуває квадратичне зростання вартості при великій кількості інтервальних надгробків), а Tombstones остаточно знищуються (`!plan.retainTombstones()`) лише тоді, коли `plan.includesBaseGeneration() == true`.
 
 
 ### 5.3 Формати зберігання даних
@@ -331,7 +327,7 @@ public interface DiskStorageReader {
 
 ### 6.1 Test Oracle
 
-1.  **Еталонна модель у пам'яті (TreeMapOracle):** Проста реалізація на базі стандартного TreeMap. Будь-які дії в J-LSM повинні давати точно такий самий результат, як і в цій моделі.
+1.  **Еталонні моделі у пам'яті (`ByteArrayMapOracle` та `TreeMapOracle`):** Незалежні реалізації на базі стандартного `TreeMap` з беззнаковим порівнянням `byte[]` (`ByteArrayMapOracle` не використовує жодних типів з `src/main`), що моделюють `put`, `delete`, `deleteRange`, `WriteBatch`, `Snapshot` і багатосесійні рестарти. Будь-які операції в J-LSM повинні давати 100% ідентичний результат.
 
 2.  **Перевірка структури файлів (SSTableDumpOracle):** Інструмент для зчитування дискових файлів, який перевіряє правильність збереження блоків та індексів.
 
@@ -369,9 +365,11 @@ public interface DiskStorageReader {
 
 #### L3 — Диференційні тести (Differential Testing)
 
-- **D-01 (Порівняння основних операцій):** Виконання тисяч випадкових операцій (запис, читання, видалення) паралельно на J-LSM і на еталонній моделі з постійною перевіркою збігу результатів.
+- **D-01 (Порівняння основних і розширених операцій):** Виконання 100 000 випадкових операцій (`put`, `delete`, `deleteRange`, `WriteBatch`, `Snapshot`, `get`, `scan`, періодичні flush/compaction та рестарти) паралельно на J-LSM (`SIZE_TIERED` і `LEVELED`) та `ByteArrayMapOracle` із постійною перевіркою інваріантів.
 
-- **D-02 (Порівняння читання діапазонів):** Перевірка того, що отримані списки елементів у заданому проміжку ключів в J-LSM та еталоні повністю ідентичні.
+- **D-02 (Порівняння читання діапазонів):** Перевірка ідентичності `scan(fromKey, toKey)` з `delete`, `deleteRange` та діапазонним затіненням відносно `ByteArrayMapOracle`.
+
+- **D-03 (Багатосідовий фаззінг на межах блоків і рівнів):** Випадкові послідовності по кількох сідах із великими значеннями (до 2100 B), ключами зі старшим бітом, довгими ключами (1500 B), `deleteRange`, `WriteBatch`, `Snapshot` та частими рестартами для обох стратегій ущільнення.
 
 #### L4 — Стійкість та відновлення (Resilience & Crash Simulation)
 
@@ -385,9 +383,9 @@ public interface DiskStorageReader {
 
 #### L5 — Мутаційне тестування та якість коду
 
-- **G-01 (Покриття коду тестами):** Перевірка того, що тести виконують щонайменше 90% усього коду ядра.
+- **G-01 (Покриття коду тестами):** Перевірка того, що тести виконують щонайменше 90% рядків коду ядра (`JaCoCo`).
 
-- **G-02 (Мутаційне тестування):** Автоматичне внесення дрібних помилок у код програми для перевірки, чи помічають їх тести (необхідно знаходити ≥ 80% помилок).
+- **G-02 (Мутаційне тестування):** Повний прогін `PITest` із мутаторами `STRONGER` по всіх 9 core-пакетах (включаючи property, диференційні та стрес-тести; виключено лише CLI та дочірні JVM-тести `MemoryConstraintTest*`, `CrashRecoveryKillTest*`, `WriteBatchCrashRecoveryTest*`) із порогом **≥ 80%**.
 
 ### 6.3 Архітектура Fault Injection та матриця збоїв
 
@@ -463,14 +461,14 @@ public interface DiskStorageReader {
 | M7 | Інтерактивна демонстраційна утиліта JLsmCli: REPL, покроковий сценарій захисту, інспектор файлів та бенчмарк. |
 | M8 | **Scope Extension (Фінальний добір LOC):**<br>• Розробник 1: `Atomic Write Batches` (інтерфейс, кадр WAL 0x03, All-or-Nothing recovery, тест R-03) та `Consistent Read Snapshots` (інтерфейс `Snapshot`, версіонування `DefaultMemTable`, ref-count pinning, тест P-08).<br>• Розробник 2: `Bloom Filters per SSTable` (бітові фільтри, хешування, інтеграція в точковий пошук, тест P-07) та `SSTable Splitting / Leveled Compaction Planner`.<br>• Спільно: `Range Deletes / Range Tombstones` (інтерфейс `deleteRange`, бінарний кадр WAL 0x04, прапорець SSTable 0x02, інтервальне затінення в `DefaultMergedIterator` та `DefaultDiskStorageReader`, наскрізний набір тестів `RangeDeleteTest`). |
 | M9 | Фінальний аудит коду (≥ 3 000 core LOC на інженера), повний прогін PIT (≥ 80%) та фінальний захист проєкту. |
-| M10 | **Стабілізація за підсумками Early Final Audit:**<br>• **PR 1 (`feat/shared-contracts-cleanup`):** заморозка оновлених контрактів (`CompactionStrategy`, `ErrorCode.POISONED`, `StorageMetrics.backgroundCleanupFailures`, `sealed WriteBatch`, `RecordLimits`, `TableMeta.level`, `CompactionPlan`, прибрані небезпечні `default` методи в `MemTable`/`TableHandle`/`DiskStorageReader`).<br>• **Паралельно Dev 1 (`fix/dev1-manifest-memtable-engine`):** порядок відкриття `MANIFEST` / read-only діагностика (bugs 10, 11, 19), збереження `TableMeta.level` у `MANIFEST`, єдина машина станів WAL (Cluster A, bug 12, sabotage 08), облік/прунінг `historyMap` і WAL-ротація (bug 8, Cluster D), єдине правило читання `resolve` (Cluster B, sabotage 16), `failMaintenance` + `POISONED` (Cluster C, bug 22), ліміти `WriteBatch` і конкурентних `scan` (bugs 9, 20, 21), підключення `CompactionStrategy`.<br>• **Паралельно Dev 2 (`fix/dev2-sst-compaction-planners`):** `SparseIndex` seek для записів на межі блоку (bug 13), CRC/формат-перевірки до алокацій у `BloomFilter` і `SparseIndex` (bugs 16, 17, sabotage 23), rollback при збоях `DefaultSSTableFlusher`/`buildSplit` (bug 18, sabotage 31), одно-власницький `DefaultTableHandle.close()`/`pin()` (Cluster E), виправлення базового покоління й рівнів у `LeveledCompactionPlanner` (bug 14, Cluster G) і зупинки холостого ущільнення в `SizeTieredCompactionPlanner` (bug 15, sabotage 24).<br>• **Фінальний спільний етап:** розширення `TreeMapOracle` і генераторів (`deleteRange`, `WriteBatch`, `Snapshot`, рестарти), повний тест-сьют на баги 8–22, саботажі й бітові пошкодження, JaCoCo ≥ 90% і PITest (`STRONGER`) ≥ 80%. |
+| M10 | **Стабілізація за підсумками Early Final Audit:**<br>• **PR 1 (`feat/shared-contracts-cleanup`):** заморозка оновлених контрактів (`CompactionStrategy`, `ErrorCode.POISONED`, `StorageMetrics.backgroundCleanupFailures`, `sealed WriteBatch`, `RecordLimits`, `TableMeta.level`, `CompactionPlan`, прибрані небезпечні `default` методи в `MemTable`/`TableHandle`/`DiskStorageReader`).<br>• **Паралельно Dev 1 (`fix/dev1-manifest-memtable-engine`):** порядок відкриття `MANIFEST` / read-only діагностика (bugs 10, 11, 19), збереження `TableMeta.level` у `MANIFEST`, єдина машина станів WAL (Cluster A, bug 12, sabotage 08), облік/прунінг `historyMap` і WAL-ротація (bug 8, Cluster D), єдине правило читання `resolve` (Cluster B, sabotage 16), `failMaintenance` + `POISONED` (Cluster C, bug 22), ліміти `WriteBatch` і конкурентних `scan` (bugs 9, 20, 21), підключення `CompactionStrategy`.<br>• **Паралельно Dev 2 (`fix/dev2-sst-compaction-planners`):** `SparseIndex` seek для записів на межі блоку (bug 13), CRC/формат-перевірки до алокацій у `BloomFilter` і `SparseIndex` (bugs 16, 17, sabotage 23), rollback при збоях `DefaultSSTableFlusher`/`buildSplit` (bug 18, sabotage 31), одно-власницький `DefaultTableHandle.close()`/`pin()` (Cluster E), виправлення базового покоління й рівнів у `LeveledCompactionPlanner` (bug 14, Cluster G) і зупинки холостого ущільнення в `SizeTieredCompactionPlanner` (bug 15, sabotage 24).<br>• **Фінальний спільний етап (`test/oracles-and-final-docs`):** незалежний оракул `ByteArrayMapOracle` та розширений `TreeMapOracle`, `D-01`/`D-02`/`D-03` і генератори `jqwik` (`deleteRange`, `WriteBatch`, `Snapshot`, рестарти на `SIZE_TIERED` і `LEVELED`), повні регресії багів #8–#22, саботажів (#08, #12, #16, #23, #24, #27, #30, #31, #34), побітових пошкоджень і `PowerLossSimulatingStorageIO`, проходження JaCoCo (≥ 90%) і PITest (`STRONGER`, ≥ 80%). |
 
 
 ## 9. Аналіз ризиків
 
 | **Ризик**                                          | **Вплив** | **Стратегія запобігання / Вирішення**                                                              |
 |----------------------------------------------------|-----------|----------------------------------------------------------------------------------------------------|
-| **Зависання або уповільнення Pitest**              | Високий   | Важкі мутаційні тести запускаються лише для найважливіших модулів ядра, виключаючи допоміжний код. |
+| **Зависання або уповільнення Pitest**              | Високий   | Виключено лише UI CLI (`io.jlsm.cli.*`) і 3 child-JVM тести (`-Xmx` / `kill -9`); повний прогін `STRONGER` виконується паралельно (8 потоків, Java 21). |
 | **Витік файлових дескрипторів під час сканування** | Середній  | Обов'язкове гарантоване закриття відкритих файлів після завершення зчитування.                     |
 | **Розбіжності у сортуванні байтів між Java та ОС** | Високий   | Використання власного строго визначеного модуля порівняння ключів.                                 |
 
