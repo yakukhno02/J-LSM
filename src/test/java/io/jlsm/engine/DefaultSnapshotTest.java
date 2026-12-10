@@ -114,20 +114,20 @@ class DefaultSnapshotTest {
                 16
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             // Write records to force Flush 1, capture Snapshot BEFORE Flush 2 (whose table minSeq > snap.seq)
             for (int i = 0; i < 10; i++) {
-                db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
+                engine.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
             }
-            ((DefaultStorageEngine) db).rotateMemTable();
-            ((DefaultStorageEngine) db).flushImmutableMemTable();
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
 
-            try (Snapshot earlySnap = db.snapshot()) {
+            try (Snapshot earlySnap = engine.snapshot()) {
                 for (int i = 10; i < 20; i++) {
-                    db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_after_%03d", i)));
+                    engine.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_after_%03d", i)));
                 }
-                ((DefaultStorageEngine) db).rotateMemTable();
-                ((DefaultStorageEngine) db).flushImmutableMemTable();
+                engine.rotateMemTable();
+                engine.flushImmutableMemTable();
 
                 List<String> earlyKeys = new ArrayList<>();
                 try (ClosableIterator<Entry> it = earlySnap.scan(null, null)) {
@@ -140,19 +140,19 @@ class DefaultSnapshotTest {
 
             // Write remaining records to force further flushes
             for (int i = 0; i < 20; i++) {
-                db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
+                engine.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_orig_%03d", i)));
             }
 
-            try (Snapshot snap = db.snapshot()) {
+            try (Snapshot snap = engine.snapshot()) {
                 // Overwrite all records and add more to trigger compaction
                 for (int i = 0; i < 20; i++) {
-                    db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_new_%03d", i)));
+                    engine.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_new_%03d", i)));
                 }
                 for (int i = 20; i < 40; i++) {
-                    db.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_new_%03d", i)));
+                    engine.put(bytes(String.format("k_%03d", i)), bytes(String.format("v_new_%03d", i)));
                 }
 
-                ((DefaultStorageEngine) db).triggerCompactionSync();
+                engine.triggerCompactionSync();
 
                 // Check point reads on snapshot
                 for (int i = 0; i < 20; i++) {
@@ -195,19 +195,17 @@ class DefaultSnapshotTest {
                 16
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
-
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 15; i++) {
-                db.put(bytes("key_" + i), bytes("val_" + i));
+                engine.put(bytes("key_" + i), bytes("val_" + i));
             }
             engine.flushImmutableMemTable();
 
-            Snapshot activeSnap = db.snapshot();
+            Snapshot activeSnap = engine.snapshot();
 
             // Trigger compaction
             for (int i = 15; i < 30; i++) {
-                db.put(bytes("key_" + i), bytes("val_" + i));
+                engine.put(bytes("key_" + i), bytes("val_" + i));
             }
             engine.flushImmutableMemTable();
             engine.triggerCompactionSync();
@@ -313,13 +311,49 @@ class DefaultSnapshotTest {
     }
 
     @Test
+    @DisplayName("Sabotage 27: Snapshot at tombstone sees deletion over flushed SSTable even after same-key re-put in active MemTable")
+    void testSnapshotPreservesSupersededTombstoneAgainstOlderSstable(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(64L * 1024);
+
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
+            engine.put(bytes("k"), bytes("v1"));
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+
+            // Delete "k" in active MemTable, capture snapshot at the tombstone sequence, then re-put "k" in same MemTable
+            engine.delete(bytes("k"));
+            try (Snapshot deletedSnap = engine.snapshot()) {
+                engine.put(bytes("k"), bytes("v2"));
+
+                // Snapshot must still observe the deletion and NOT resurrect "v1" from the flushed SSTable or leak "v2"
+                assertThat(deletedSnap.get(bytes("k"))).isNull();
+                List<String> entries = new ArrayList<>();
+                try (ClosableIterator<Entry> it = deletedSnap.scan(null, null)) {
+                    while (it.hasNext()) {
+                        Entry entry = it.next();
+                        entries.add(asString(entry.key()) + "=" + asString(entry.value()));
+                    }
+                }
+                assertThat(entries).isEmpty();
+                assertThat(asString(engine.get(bytes("k")))).isEqualTo("v2");
+            }
+
+            // Flush after snapshot closes and confirm latest value remains intact
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+            assertThat(asString(engine.get(bytes("k")))).isEqualTo("v2");
+        }
+    }
+
+    @Test
     @DisplayName("Snapshot reads from immutable memtable, filters future range tombstones, and handles closed scan iterator")
     void testSnapshotImmutableMemTableAndEdgeBranches(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults()
                 .withDurabilityMode(DurabilityMode.BUFFERED)
                 .withMemtableBytes(1024L);
-        RecoveryResult rec = new RecoveryManager(new io.jlsm.internal.io.StandardStorageIO(), tempDir, options).recover();
-        try (DefaultStorageEngine engine = new DefaultStorageEngine(new io.jlsm.internal.io.StandardStorageIO(), tempDir, options, rec)) {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             engine.put(bytes("a1"), bytes("v1"));
             engine.put(bytes("b1"), bytes("v2"));
             engine.deleteRange(bytes("x1"), bytes("x9"));
@@ -349,16 +383,71 @@ class DefaultSnapshotTest {
         // Verify snapshot on immutable memtable when active memtable is non-empty and closed() flag works
         Path dir2 = tempDir.resolve("snap-imm-2");
         Files.createDirectories(dir2);
-        try (KVDatabase db = KVDatabase.open(dir2, options)) {
-            db.put(bytes("imm_k"), bytes("imm_v"));
-            db.deleteRange(bytes("d1"), bytes("d5"));
-            DefaultStorageEngine eng = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine eng = EngineTestSupport.openEngine(dir2, options)) {
+            eng.put(bytes("imm_k"), bytes("imm_v"));
+            eng.deleteRange(bytes("d1"), bytes("d5"));
             eng.rotateMemTable();
-            DefaultSnapshot snap = (DefaultSnapshot) db.snapshot();
+            DefaultSnapshot snap = (DefaultSnapshot) eng.snapshot();
             assertThat(asString(snap.get(bytes("imm_k")))).isEqualTo("imm_v");
             snap.close();
             assertThat(snap.isClosed()).isTrue();
             eng.flushImmutableMemTable();
+        }
+    }
+
+    @Test
+    @DisplayName("Validates snapshot rangeTombstone sequence boundaries, empty value extraction, exact empty scan [k, k), and unclosed scan iterators closed by snap.close()")
+    void testSnapshotBoundaryConditionsAndIteratorClosure(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions opts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(64L * 1024);
+
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, opts)) {
+            // 1. Empty byte[] value + flushed SSTable where table.minSequence() <= snap.seq AND RT seq == snap.seq
+            engine.put(bytes("emptyValKey"), new byte[0]);
+            engine.put(bytes("s1"), bytes("v1"));
+            engine.deleteRange(bytes("r1"), bytes("r5")); // RT in flushed SSTable
+            engine.rotateMemTable();
+            engine.flushImmutableMemTable();
+
+            // 2. Put + RangeDelete in immutableMemTable AND activeMemTable at or below snapshot seq
+            engine.put(bytes("imm1"), bytes("iv1"));
+            engine.deleteRange(bytes("immR1"), bytes("immR5"));
+            engine.rotateMemTable(); // into immutableMemTable
+            engine.put(bytes("act1"), bytes("av1"));
+            engine.deleteRange(bytes("actR1"), bytes("actR5")); // RT exactly at snap.sequenceNumber()!
+
+            try (DefaultSnapshot snap = (DefaultSnapshot) engine.snapshot()) {
+                // Future writes AFTER snapshot (seq > snap.sequenceNumber())
+                engine.put(bytes("imm1"), bytes("iv1_future"));
+                engine.deleteRange(bytes("emptyValKey"), bytes("emptyValKeyz"));
+
+                // Empty value extraction returns empty byte[] (not null)
+                assertThat(snap.get(bytes("emptyValKey"))).isNotNull().isEmpty();
+
+                // Over-limit scan bounds rejected
+                assertThatThrownBy(() -> snap.scan(new byte[4064], null))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> snap.scan(null, new byte[4064]))
+                        .isInstanceOf(IllegalArgumentException.class);
+
+                // Exact equal fromKey == toKey produces SnapshotEmptyIterator
+                try (ClosableIterator<Entry> emptyEq = snap.scan(bytes("act1"), bytes("act1"))) {
+                    assertThat(emptyEq.hasNext()).isFalse();
+                    assertThatThrownBy(emptyEq::next).isInstanceOf(NoSuchElementException.class);
+                }
+
+                // Leave a ScanIterator AND an EmptyIterator OPEN when snap.close() runs -> snap.close() must close both cleanly
+                ClosableIterator<Entry> unclosedScan = snap.scan(null, null);
+                assertThat(unclosedScan.hasNext()).isTrue();
+                ClosableIterator<Entry> unclosedEmpty = snap.scan(bytes("z"), bytes("z"));
+                assertThat(unclosedEmpty.hasNext()).isFalse();
+
+                snap.close();
+                // After snap.close(), SnapshotScanIterator is closed and returns false cleanly
+                assertThat(unclosedScan.hasNext()).isFalse();
+                assertThatThrownBy(unclosedScan::next).isInstanceOf(NoSuchElementException.class);
+            }
         }
     }
 }

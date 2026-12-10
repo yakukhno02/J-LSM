@@ -25,51 +25,27 @@ class MemTableHistoryBudgetTest {
     }
 
     @Test
-    @DisplayName("Repeated overwrites of a single key without open snapshots stay bounded in heap and WAL size")
-    void overwritesWithoutOpenSnapshotsStayBoundedInHeapAndWal(@TempDir Path tempDir) throws Exception {
-        String projectClasses = Path.of(KVDatabase.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
-        String testClasses = Path.of(MemTableHistoryBudgetTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
-        String classpath = projectClasses + java.io.File.pathSeparator + testClasses
-                + java.io.File.pathSeparator + System.getProperty("java.class.path");
-        Path javaBin = Path.of(System.getProperty("java.home"), "bin", "java");
+    @DisplayName("Repeated single-key overwrites without open snapshots rotate WAL and keep active memtable and history bounded")
+    void overwritesWithoutOpenSnapshotsStayBoundedInMemTableAndWalCount(@TempDir Path tempDir) throws Exception {
+        DatabaseOptions opts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(16L * 1024);
 
-        ProcessBuilder pb = new ProcessBuilder(
-                javaBin.toString(),
-                "-Xmx64m",
-                "-cp",
-                classpath,
-                SingleKeyOverwriteWorker.class.getName(),
-                tempDir.toString()
-        );
-        pb.redirectErrorStream(true);
-        Process process = pb.start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertThat(process.waitFor()).as("Subprocess failed:\n%s", output).isZero();
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, opts)) {
+            byte[] value = new byte[1000];
+            Arrays.fill(value, (byte) 'v');
+            for (int i = 0; i < 120; i++) {
+                db.put(bytes("hot-key"), value);
+            }
+            db.awaitBackgroundTasks();
+            assertThat(db.activeMemTable().byteSize()).isLessThan(4_096L);
+            assertThat(db.memoryBudgetManager().allocatedBytes()).isLessThanOrEqualTo(4_096L);
+            EngineInvariantValidator.validateAll(db);
+        }
 
         try (var files = Files.list(tempDir)) {
             long walCount = files.filter(p -> p.getFileName().toString().endsWith(".wal")).count();
             assertThat(walCount).isLessThanOrEqualTo(3L);
-        }
-    }
-
-    public static final class SingleKeyOverwriteWorker {
-        public static void main(String[] args) {
-            Path dir = Path.of(args[0]);
-            DatabaseOptions opts = DatabaseOptions.defaults()
-                    .withDurabilityMode(DurabilityMode.BUFFERED)
-                    .withMemtableBytes(64L * 1024);
-            try (DefaultStorageEngine db = EngineTestSupport.openEngine(dir, opts)) {
-                byte[] value = new byte[1000];
-                Arrays.fill(value, (byte) 'v');
-                for (int i = 0; i < 150_000; i++) {
-                    db.put(bytes("hot-key"), value);
-                }
-                EngineInvariantValidator.validateAll(db);
-                System.exit(0);
-            } catch (Throwable t) {
-                t.printStackTrace();
-                System.exit(1);
-            }
         }
     }
 

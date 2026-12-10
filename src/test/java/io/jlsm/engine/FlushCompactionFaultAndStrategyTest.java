@@ -15,6 +15,7 @@ import io.jlsm.compaction.CompactionPlanner;
 import io.jlsm.compaction.Compactor;
 import io.jlsm.compaction.LeveledCompactionPlanner;
 import io.jlsm.internal.io.ChannelIO;
+import io.jlsm.internal.io.FaultInjectingStorage;
 import io.jlsm.internal.io.LockHandle;
 import io.jlsm.internal.io.StandardStorageIO;
 import io.jlsm.internal.io.StorageIO;
@@ -422,6 +423,136 @@ class FlushCompactionFaultAndStrategyTest {
         assertThatThrownBy(db::close)
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+    }
+
+
+    @Test
+    @DisplayName("Bug 18 + Bug 22 flush fault sweep: every N-th I/O call failing during flush leaves exactly 1 table on reopen")
+    void everyFileOperationOfAFlushFailsInTurn(@TempDir Path root) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
+        int operations = Integer.MAX_VALUE;
+        for (int n = 0; n <= operations; n++) {
+            Path dir = Files.createDirectory(root.resolve("sweep-" + n));
+            FaultInjectingStorage storage = new FaultInjectingStorage(new StandardStorageIO());
+            RecoveryResult recovered = new RecoveryManager(storage, dir, options).recover();
+            DefaultStorageEngine db = new DefaultStorageEngine(storage, dir, options, recovered);
+            boolean closedPoisoned = false;
+            try {
+                db.put(bytes("a"), bytes("1"));
+                db.rotateMemTable();
+                storage.reset();
+                if (n > 0) {
+                    storage.failOnNthIoCall(n);
+                }
+                boolean poisoned = false;
+                try {
+                    db.flushImmutableMemTable();
+                } catch (StorageException e) {
+                    poisoned = (e.code() == ErrorCode.POISONED);
+                }
+                if (n == 0) {
+                    operations = (int) storage.ioCallCount();
+                    assertThat(operations).isGreaterThan(0);
+                }
+                storage.reset();
+                if (!poisoned) {
+                    db.flushImmutableMemTable();
+                    assertThat(db.metrics().liveTablesCount()).isEqualTo(1);
+                    assertThat(sstNames(dir)).hasSize(1);
+                }
+            } finally {
+                storage.reset();
+                try {
+                    db.close();
+                } catch (StorageException e) {
+                    assertThat(e.code()).isEqualTo(ErrorCode.POISONED);
+                    closedPoisoned = true;
+                }
+            }
+            if (closedPoisoned) {
+                assertThat(sstNames(dir)).hasSize(1);
+            }
+            try (KVDatabase reopened = KVDatabase.open(dir, options)) {
+                assertThat(reopened.metrics().liveTablesCount())
+                        .as("step n=%d must yield exactly 1 live table after reopen", n)
+                        .isEqualTo(1);
+                assertThat(sstNames(dir))
+                        .as("step n=%d must have exactly 1 .sst file after reopen", n)
+                        .hasSize(1);
+                assertThat(reopened.get(bytes("a"))).isEqualTo(bytes("1"));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Bug 14 E2E: deleteRange stays deleted after LEVELED compactions and reopen")
+    void deletedRangeStaysDeletedWithLeveledPlannerAndReopen(@TempDir Path dir) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(1L)
+                .withCompactionTrigger(2)
+                .withMaxLiveTables(64);
+        LeveledCompactionPlanner planner = new LeveledCompactionPlanner(3, 1024L * 1024, 10, 7, 1L);
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(dir, options, planner)) {
+            db.put(bytes("a"), bytes("A"));
+            db.put(bytes("x"), bytes("X"));
+            db.put(bytes("y"), bytes("Y"));
+            db.put(bytes("c0"), bytes("C"));
+            db.awaitBackgroundTasks();
+
+            db.deleteRange(bytes("b"), bytes("zz"));
+            db.put(bytes("a"), bytes("A2"));
+            db.put(bytes("a"), bytes("A3"));
+            db.put(bytes("a"), bytes("A4"));
+            db.awaitBackgroundTasks();
+
+            assertThat(db.get(bytes("a"))).isEqualTo(bytes("A4"));
+            assertThat(db.get(bytes("x"))).isNull();
+            assertThat(db.get(bytes("y"))).isNull();
+            assertThat(db.get(bytes("c0"))).isNull();
+        }
+        try (DefaultStorageEngine reopened = EngineTestSupport.openEngine(dir, options,
+                new LeveledCompactionPlanner(3, 1024L * 1024, 10, 7, 1L))) {
+            assertThat(reopened.get(bytes("a"))).isEqualTo(bytes("A4"));
+            assertThat(reopened.get(bytes("x"))).isNull();
+            assertThat(reopened.get(bytes("y"))).isNull();
+            assertThat(reopened.get(bytes("c0"))).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("Bug 15 E2E: idle database stops compacting after bursts of writes")
+    void idleDatabaseStopsCompactingAfterHeavyWrites(@TempDir Path dir) throws Exception {
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(256L * 1024L)
+                .withCompactionTrigger(4)
+                .withMaxLiveTables(32);
+        java.util.Random random = new java.util.Random(7L);
+        try (KVDatabase db = KVDatabase.open(dir, options)) {
+            byte[] value = new byte[512];
+            for (int i = 0; i < 12_000; i++) {
+                random.nextBytes(value);
+                db.put(bytes(String.format("key%08d", i)), value);
+            }
+            long first = db.metrics().compactionCount();
+            long last = first;
+            int constantTicks = 0;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (constantTicks < 20 && System.nanoTime() < deadline) {
+                Thread.sleep(100);
+                long now = db.metrics().compactionCount();
+                if (now == last) {
+                    constantTicks++;
+                } else {
+                    constantTicks = 0;
+                    last = now;
+                }
+            }
+            assertThat(constantTicks)
+                    .as("compactionCount stayed non-constant after last write (went from %d to %d)", first, last)
+                    .isEqualTo(20);
+        }
     }
 
     private static List<String> sstNames(Path dir) throws IOException {

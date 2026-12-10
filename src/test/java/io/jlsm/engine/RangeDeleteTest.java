@@ -104,25 +104,24 @@ class RangeDeleteTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 20; i++) {
-                db.put(bytes(String.format("k_%02d", i)), bytes("val_" + i));
+                engine.put(bytes(String.format("k_%02d", i)), bytes("val_" + i));
             }
             assertThat(engine.liveTables()).isNotEmpty();
 
             // Active memtable performs range delete over flushed keys k_05 to k_15
-            db.deleteRange(bytes("k_05"), bytes("k_15"));
+            engine.deleteRange(bytes("k_05"), bytes("k_15"));
 
-            assertThat(asString(db.get(bytes("k_04")))).isEqualTo("val_4");
-            assertThat(db.get(bytes("k_05"))).isNull();
-            assertThat(db.get(bytes("k_10"))).isNull();
-            assertThat(db.get(bytes("k_14"))).isNull();
-            assertThat(asString(db.get(bytes("k_15")))).isEqualTo("val_15");
+            assertThat(asString(engine.get(bytes("k_04")))).isEqualTo("val_4");
+            assertThat(engine.get(bytes("k_05"))).isNull();
+            assertThat(engine.get(bytes("k_10"))).isNull();
+            assertThat(engine.get(bytes("k_14"))).isNull();
+            assertThat(asString(engine.get(bytes("k_15")))).isEqualTo("val_15");
 
             // Scan should also mask shadowed records
             List<String> keys = new ArrayList<>();
-            try (ClosableIterator<Entry> it = db.scan(bytes("k_00"), bytes("k_20"))) {
+            try (ClosableIterator<Entry> it = engine.scan(bytes("k_00"), bytes("k_20"))) {
                 while (it.hasNext()) {
                     keys.add(new String(it.next().key(), StandardCharsets.UTF_8));
                 }
@@ -146,27 +145,26 @@ class RangeDeleteTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 20; i++) {
-                db.put(bytes(String.format("rec_%02d", i)), bytes("data_" + i));
+                engine.put(bytes(String.format("rec_%02d", i)), bytes("data_" + i));
             }
             engine.flushImmutableMemTable();
             int tablesBefore = engine.liveTables().size();
 
             // Insert range deletes and trigger another flush
-            db.deleteRange(bytes("rec_02"), bytes("rec_18"));
+            engine.deleteRange(bytes("rec_02"), bytes("rec_18"));
             for (int i = 0; i < 15; i++) {
-                db.put(bytes(String.format("filler_%02d", i)), bytes("filler_payload_long_" + i));
+                engine.put(bytes(String.format("filler_%02d", i)), bytes("filler_payload_long_" + i));
             }
             engine.flushImmutableMemTable();
             assertThat(engine.liveTables().size()).isGreaterThan(tablesBefore);
 
-            assertThat(asString(db.get(bytes("rec_01")))).isEqualTo("data_1");
-            assertThat(db.get(bytes("rec_02"))).isNull();
-            assertThat(db.get(bytes("rec_10"))).isNull();
-            assertThat(db.get(bytes("rec_17"))).isNull();
-            assertThat(asString(db.get(bytes("rec_18")))).isEqualTo("data_18");
+            assertThat(asString(engine.get(bytes("rec_01")))).isEqualTo("data_1");
+            assertThat(engine.get(bytes("rec_02"))).isNull();
+            assertThat(engine.get(bytes("rec_10"))).isNull();
+            assertThat(engine.get(bytes("rec_17"))).isNull();
+            assertThat(asString(engine.get(bytes("rec_18")))).isEqualTo("data_18");
         }
     }
 

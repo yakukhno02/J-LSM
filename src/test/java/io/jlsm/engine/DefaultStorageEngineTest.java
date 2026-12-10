@@ -9,7 +9,6 @@ import io.jlsm.api.KVDatabase;
 import io.jlsm.api.StorageException;
 import io.jlsm.api.WriteBatch;
 import io.jlsm.internal.io.FaultInjectingStorage;
-import io.jlsm.internal.io.StandardStorageIO;
 import java.time.Duration;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import io.jlsm.wal.DefaultWalWriter;
@@ -219,6 +218,18 @@ class DefaultStorageEngineTest {
         assertThatThrownBy(db::sync)
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
+
+        assertThatThrownBy(db::snapshot)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
+
+        assertThatThrownBy(db::metrics)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
+
+        assertThatThrownBy(() -> db.backup(tempDir.resolve("backup-after-close")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.CLOSED));
     }
 
     @Test
@@ -251,8 +262,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
             assertThat(engine.liveTables()).isEmpty();
 
             // Insert records until threshold is crossed
@@ -339,8 +350,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
 
             // Trigger exactly 4 flushes into 4 live SSTables
             for (int batch = 0; batch < 4; batch++) {
@@ -373,8 +384,8 @@ class DefaultStorageEngineTest {
             assertThat(Files.exists(tempDir.resolve("000004.sst"))).isFalse();
         }
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
             assertThat(engine.liveTables()).hasSize(1);
             for (int batch = 0; batch < 4; batch++) {
                 for (int i = 0; i < 25; i++) {
@@ -399,8 +410,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
 
             db.put(bytes("k1"), bytes("v1"));
             db.put(bytes("k2"), bytes("v2"));
@@ -451,8 +462,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
 
             for (int i = 0; i < 10; i++) {
                 db.put(bytes("a_" + i), bytes("val_a_" + i));
@@ -505,8 +516,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
 
             db.put(bytes("only_key"), bytes("only_val"));
             db.delete(bytes("only_key"));
@@ -522,8 +533,8 @@ class DefaultStorageEngineTest {
             assertThat(db.get(bytes("only_key"))).isNull();
         }
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
             assertThat(engine.liveTables()).isEmpty();
             assertThat(db.get(bytes("only_key"))).isNull();
         }
@@ -576,8 +587,8 @@ class DefaultStorageEngineTest {
         Path wal1 = tempDir.resolve("000001.wal");
         assertThat(Files.exists(wal1)).isTrue();
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
             assertThat(asString(db.get(bytes("k1")))).isEqualTo("v1");
             db.put(bytes("k2"), bytes("v2"));
 
@@ -604,8 +615,8 @@ class DefaultStorageEngineTest {
                 defaults.maxLiveTables()
         );
 
-        try (KVDatabase db = KVDatabase.open(tempDir, options)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
+            DefaultStorageEngine engine = db;
             for (int i = 0; i < 60; i++) {
                 db.put(bytes("key" + i), bytes("value" + i));
                 engine.rotateMemTable();
@@ -621,20 +632,13 @@ class DefaultStorageEngineTest {
         }
     }
 
-    // ---- Grader hypothesis tests (midterm feedback) ----
-
-    /** Opens the engine the way KVDatabase.open does, but typed, so tests reach the package-private hooks without a cast. */
-    private static DefaultStorageEngine openEngine(Path dir, DatabaseOptions options) throws Exception {
-        StandardStorageIO storage = new StandardStorageIO();
-        RecoveryResult recovered = new RecoveryManager(storage, dir, options).recover();
-        return new DefaultStorageEngine(storage, dir, options, recovered);
-    }
+    // ---- Regression and isolation edge cases ----
 
     @Test
     @DisplayName("Exposes live memtable hooks and accurate StorageMetrics counters across flush")
     void testEngineMemTableHooksAndMetrics(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults().withCompactionTrigger(2);
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             assertThat(db.activeMemTable()).isNotNull();
             assertThat(db.immutableMemTable()).isNull();
             assertThat(db.activeWalId()).isGreaterThan(0L);
@@ -676,44 +680,44 @@ class DefaultStorageEngineTest {
     }
 
     @Test
-    @DisplayName("Grader hypothesis: a value overwritten and flushed after a reopen stays overwritten after the next reopen")
-    void graderOverwriteSurvivesSecondReopen(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Overwritten value flushed after reopen persists across subsequent reopen")
+    void overwrittenKeyFlushedAfterReopenPersistsAcrossNextReopen(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults();
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             db.put(bytes("k"), bytes("v1"));
         }
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             db.put(bytes("k"), bytes("v2"));
             db.rotateMemTable();
             db.flushImmutableMemTable();
             assertThat(asString(db.get(bytes("k")))).isEqualTo("v2");
         }
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             assertThat(asString(db.get(bytes("k")))).isEqualTo("v2");
         }
     }
 
     @Test
-    @DisplayName("Grader hypothesis: a key deleted and flushed after a reopen stays deleted after the next reopen")
-    void graderDeleteSurvivesSecondReopen(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Deleted key flushed after reopen remains absent after subsequent reopen")
+    void deletedKeyFlushedAfterReopenStaysDeletedAcrossNextReopen(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults();
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             db.put(bytes("k"), bytes("v1"));
         }
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             db.delete(bytes("k"));
             db.rotateMemTable();
             db.flushImmutableMemTable();
             assertThat(db.get(bytes("k"))).isNull();
         }
-        try (DefaultStorageEngine db = openEngine(tempDir, options)) {
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             assertThat(db.get(bytes("k"))).isNull();
         }
     }
 
     @Test
-    @DisplayName("Grader hypothesis: overwriting one key 20,000 times does not block put()")
-    void graderRepeatedOverwritesDoNotBlock(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Overwriting a single key 20,000 times does not stall put() on memory budget")
+    void repeatedSingleKeyOverwritesDoNotBlockPut(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
         byte[] value = new byte[1000];
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
@@ -727,8 +731,8 @@ class DefaultStorageEngineTest {
     }
 
     @Test
-    @DisplayName("Grader hypothesis: after one failed flush, later puts complete once the disk works again")
-    void graderPutsContinueAfterFailedFlush(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Subsequent puts proceed once I/O recovers after transient flush failure")
+    void subsequentPutsContinueAfterTransientFlushFailure(@TempDir Path tempDir) throws Exception {
         DatabaseOptions options = DatabaseOptions.defaults()
                 .withDurabilityMode(DurabilityMode.BUFFERED)
                 .withMemtableBytes(2048);
@@ -756,8 +760,8 @@ class DefaultStorageEngineTest {
     }
 
     @Test
-    @DisplayName("Grader hypothesis: an open scan does not see a key written after the scan was opened")
-    void graderScanIsIsolatedFromLaterWrites(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Open scan iterator stays isolated from writes committed after scan start")
+    void openScanRemainsIsolatedFromSubsequentWrites(@TempDir Path tempDir) throws Exception {
         try (KVDatabase db = KVDatabase.open(tempDir, DatabaseOptions.defaults())) {
             for (String k : List.of("a", "b", "c", "d", "e")) {
                 db.put(bytes(k), bytes("1"));
@@ -970,8 +974,8 @@ class DefaultStorageEngineTest {
         Files.createDirectories(dir1);
         DatabaseOptions opts = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
 
-        try (KVDatabase db = KVDatabase.open(dir1, opts)) {
-            DefaultStorageEngine engine = (DefaultStorageEngine) db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(dir1, opts)) {
+            DefaultStorageEngine engine = db;
             db.put(bytes("imm_key"), bytes("imm_val"));
             engine.rotateMemTable();
             // Hits immutableMemTable.get() before flush
@@ -1013,6 +1017,7 @@ class DefaultStorageEngineTest {
         for (int i = 6; i < 12; i++) {
             poisonedEngine.put(bytes("p2_" + i), bytes("v_" + "x".repeat(40)));
         }
+        io.jlsm.api.Snapshot snapBeforePoison = poisonedEngine.snapshot();
         poisonedEngine.rotateMemTable();
         // Flush triggers background compaction deterministically; fail on compaction's MANIFEST commit syncDirectory
         long callsBeforeFlush = faultStorage.ioCallCount();
@@ -1048,6 +1053,25 @@ class DefaultStorageEngineTest {
         assertThatThrownBy(poisonedEngine::sync)
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> poisonedEngine.backup(tempDir.resolve("poison-backup")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(poisonedEngine::metrics)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(poisonedEngine::rotateMemTable)
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> poisonedEngine.performCompaction(true))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> snapBeforePoison.get(bytes("p1_0")))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        assertThatThrownBy(() -> snapBeforePoison.scan(null, null))
+                .isInstanceOf(StorageException.class)
+                .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
+        snapBeforePoison.close();
 
         assertThatThrownBy(poisonedEngine::close)
                 .isInstanceOf(StorageException.class)
@@ -1065,7 +1089,7 @@ class DefaultStorageEngineTest {
                 .withMemtableBytes(4096L)
                 .withCompactionTrigger(2);
 
-        try (DefaultStorageEngine engine = (DefaultStorageEngine) DatabaseFactory.open(tempDir, options, planner)) {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options, planner)) {
             assertThat(engine.compactionPlanner()).isSameAs(planner);
 
             for (int i = 0; i < 10; i++) {

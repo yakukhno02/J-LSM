@@ -6,13 +6,17 @@ import io.jlsm.api.ErrorCode;
 import io.jlsm.api.KVDatabase;
 import io.jlsm.api.StorageException;
 import io.jlsm.api.WriteBatch;
+import io.jlsm.internal.io.ChannelIO;
 import io.jlsm.internal.io.FaultInjectingStorage;
+import io.jlsm.internal.io.LockHandle;
 import io.jlsm.internal.io.StandardStorageIO;
+import io.jlsm.internal.io.StorageIO;
 import io.jlsm.wal.DefaultWalWriter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -20,7 +24,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,7 +44,9 @@ class ManifestWalLifecycleAndCrashTest {
         Files.createDirectories(dst);
         try (var stream = Files.list(src)) {
             for (Path p : (Iterable<Path>) stream::iterator) {
-                Files.copy(p, dst.resolve(p.getFileName()));
+                if (Files.isRegularFile(p)) {
+                    Files.copy(p, dst.resolve(p.getFileName()));
+                }
             }
         }
     }
@@ -79,6 +90,113 @@ class ManifestWalLifecycleAndCrashTest {
             assertThat(reopened.get(bytes("k-1"))).isNotNull();
             assertThat(reopened.get(bytes("k-39"))).isNotNull();
             EngineInvariantValidator.validateAll(reopened);
+        }
+    }
+
+    @Test
+    @DisplayName("Bug 10 live intercept: tearing every live MANIFEST frame write recovers all acknowledged puts")
+    void liveManifestWritesTruncatedAtEveryFrameRecoverAllAcknowledgedWrites(@TempDir Path root) throws Exception {
+        Path live = root.resolve("live");
+        Files.createDirectories(live);
+        Path snapshotsRoot = root.resolve("crash-images");
+        Files.createDirectories(snapshotsRoot);
+
+        Map<String, String> acknowledged = new LinkedHashMap<>();
+        record CrashImage(Path dir, Map<String, String> expected) {}
+        List<CrashImage> captured = new ArrayList<>();
+        AtomicBoolean armed = new AtomicBoolean(false);
+        StandardStorageIO delegate = new StandardStorageIO();
+
+        StorageIO crashCapturingIo = new StorageIO() {
+            @Override
+            public ChannelIO openRead(Path file) throws IOException {
+                return delegate.openRead(file);
+            }
+
+            @Override
+            public ChannelIO createNew(Path file) throws IOException {
+                return delegate.createNew(file);
+            }
+
+            @Override
+            public ChannelIO openReadWrite(Path file) throws IOException {
+                ChannelIO real = delegate.openReadWrite(file);
+                if (!file.getFileName().toString().equals(RecoveryManager.MANIFEST_FILE_NAME)) {
+                    return real;
+                }
+                return new ChannelIO() {
+                    @Override
+                    public int read(ByteBuffer dst, long position) throws IOException {
+                        return real.read(dst, position);
+                    }
+
+                    @Override
+                    public int write(ByteBuffer src, long position) throws IOException {
+                        if (armed.get() && position > 0 && src.remaining() >= 4) {
+                            int idx = captured.size();
+                            Path crashDir = snapshotsRoot.resolve("img-" + idx);
+                            try {
+                                copyDir(live, crashDir);
+                                Files.deleteIfExists(crashDir.resolve(RecoveryManager.LOCK_FILE_NAME));
+                                ByteBuffer partial = src.duplicate();
+                                int cutLen = Math.max(1, partial.remaining() / 2);
+                                partial.limit(partial.position() + cutLen);
+                                try (FileChannel mCh = FileChannel.open(
+                                        crashDir.resolve(RecoveryManager.MANIFEST_FILE_NAME),
+                                        StandardOpenOption.WRITE)) {
+                                    while (partial.hasRemaining()) {
+                                        mCh.write(partial, position + (partial.position() - src.position()));
+                                    }
+                                }
+                                captured.add(new CrashImage(crashDir, new LinkedHashMap<>(acknowledged)));
+                            } catch (Exception e) {
+                                throw new IOException("Failed to capture crash image", e);
+                            }
+                        }
+                        return real.write(src, position);
+                    }
+
+                    @Override public long size() throws IOException { return real.size(); }
+                    @Override public void truncate(long size) throws IOException { real.truncate(size); }
+                    @Override public void force(boolean metaData) throws IOException { real.force(metaData); }
+                    @Override public void close() throws IOException { real.close(); }
+                };
+            }
+
+            @Override public void atomicMove(Path source, Path target) throws IOException { delegate.atomicMove(source, target); }
+            @Override public void syncDirectory(Path directory) throws IOException { delegate.syncDirectory(directory); }
+            @Override public void deleteIfExists(Path file) throws IOException { delegate.deleteIfExists(file); }
+            @Override public LockHandle acquireLock(Path lockFile) throws IOException { return delegate.acquireLock(lockFile); }
+        };
+
+        DatabaseOptions opts = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.SYNC)
+                .withMemtableBytes(512L)
+                .withCompactionTrigger(2);
+
+        RecoveryResult rec = new RecoveryManager(crashCapturingIo, live, opts).recover();
+        try (DefaultStorageEngine db = new DefaultStorageEngine(crashCapturingIo, live, opts, rec)) {
+            armed.set(true);
+            for (int round = 0; round < 6; round++) {
+                String k = "live-k-" + round;
+                String v = "live-val-" + round + "-" + "x".repeat(32);
+                db.put(bytes(k), bytes(v));
+                acknowledged.put(k, v);
+                db.rotateMemTable();
+                db.flushImmutableMemTable();
+            }
+            db.awaitBackgroundTasks();
+        }
+
+        assertThat(captured).isNotEmpty();
+        for (CrashImage crash : captured) {
+            try (KVDatabase reopened = KVDatabase.open(crash.dir(), opts)) {
+                for (Map.Entry<String, String> entry : crash.expected().entrySet()) {
+                    assertThat(reopened.get(bytes(entry.getKey())))
+                            .as("Crash image %s must preserve acknowledged key %s", crash.dir().getFileName(), entry.getKey())
+                            .isEqualTo(bytes(entry.getValue()));
+                }
+            }
         }
     }
 

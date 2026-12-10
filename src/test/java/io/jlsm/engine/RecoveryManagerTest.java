@@ -393,4 +393,103 @@ class RecoveryManagerTest {
             recovered.lockHandle().close();
         }
     }
+
+    @Test
+    @DisplayName("Recovery failure after opening resources closes activeWalWriter, manifestStore, and lockHandle with suppressed errors and handles out-of-order WAL sequences")
+    void testRecoveryCleanupSuppressedExceptionsAndDescendingSequences(@TempDir Path tempDir) throws Exception {
+        StorageIO realIO = new StandardStorageIO();
+        DatabaseOptions options = DatabaseOptions.defaults();
+
+        // 1. Out-of-order sequences across multiple records in a single WAL: seq=10 then seq=5 -> highSequence stays 10
+        Path seqDir = tempDir.resolve("desc-seq");
+        Files.createDirectories(seqDir);
+        try (ChannelIO ch = realIO.createNew(seqDir.resolve(RecoveryManager.walFileName(1L)));
+             DefaultWalWriter w = DefaultWalWriter.create(ch, 1L, options.durabilityMode())) {
+            w.append(10L, RecordKind.PUT, bytes("kA"), bytes("vA"));
+            w.append(5L, RecordKind.PUT, bytes("kB"), bytes("vB"));
+        }
+        Path mPath = seqDir.resolve(RecoveryManager.MANIFEST_FILE_NAME);
+        try (ChannelIO mCh = realIO.createNew(mPath);
+             DefaultManifestStore st = DefaultManifestStore.open(mCh, mPath, ManifestSnapshot.empty())) {
+            st.commit(new ManifestSnapshot(1L, 2L, 0L, List.of(new WalMeta(1L, false)), List.of()));
+        }
+        RecoveryResult seqRes = new RecoveryManager(realIO, seqDir, options).recover();
+        try {
+            assertThat(seqRes.highSequence()).isEqualTo(10L);
+            assertThat(seqRes.activeMemTable().get(key("kA"))).isPresent();
+            assertThat(seqRes.activeMemTable().get(key("kB"))).isPresent();
+        } finally {
+            seqRes.activeWalWriter().close();
+            seqRes.manifestStore().close();
+            seqRes.lockHandle().close();
+        }
+
+        // 2. Failure during syncDirectory after activeWalWriter + manifestStore + lockHandle are opened; all three close() throw
+        Path failDir = tempDir.resolve("fail-cleanup");
+        Files.createDirectories(failDir);
+        StorageIO failingIO = new StorageIO() {
+            @Override
+            public ChannelIO openRead(Path file) throws java.io.IOException {
+                return realIO.openRead(file);
+            }
+            @Override
+            public ChannelIO createNew(Path file) throws java.io.IOException {
+                ChannelIO ch = realIO.createNew(file);
+                if (file.getFileName().toString().endsWith(".wal")) {
+                    return wrapCloseFails(ch, "wal close failed");
+                }
+                return ch;
+            }
+            @Override
+            public ChannelIO openReadWrite(Path file) throws java.io.IOException {
+                ChannelIO ch = realIO.openReadWrite(file);
+                if (file.getFileName().toString().equals(RecoveryManager.MANIFEST_FILE_NAME)) {
+                    return wrapCloseFails(ch, "manifest close failed");
+                }
+                return ch;
+            }
+            @Override
+            public void atomicMove(Path src, Path dst) throws java.io.IOException {
+                realIO.atomicMove(src, dst);
+            }
+            @Override
+            public void syncDirectory(Path directory) throws java.io.IOException {
+                throw new java.io.IOException("simulated syncDirectory failure");
+            }
+            @Override
+            public void deleteIfExists(Path file) throws java.io.IOException {
+                realIO.deleteIfExists(file);
+            }
+            @Override
+            public io.jlsm.internal.io.LockHandle acquireLock(Path lockFile) throws java.io.IOException {
+                io.jlsm.internal.io.LockHandle lh = realIO.acquireLock(lockFile);
+                return () -> {
+                    try {
+                        lh.close();
+                    } catch (Exception ignored) {}
+                    throw new java.io.IOException("lock close failed");
+                };
+            }
+            private ChannelIO wrapCloseFails(ChannelIO delegate, String msg) {
+                return new ChannelIO() {
+                    @Override public int read(java.nio.ByteBuffer dst, long pos) throws java.io.IOException { return delegate.read(dst, pos); }
+                    @Override public int write(java.nio.ByteBuffer src, long pos) throws java.io.IOException { return delegate.write(src, pos); }
+                    @Override public long size() throws java.io.IOException { return delegate.size(); }
+                    @Override public void truncate(long size) throws java.io.IOException { delegate.truncate(size); }
+                    @Override public void force(boolean metaData) throws java.io.IOException { delegate.force(metaData); }
+                    @Override public void close() throws java.io.IOException {
+                        delegate.close();
+                        throw new java.io.IOException(msg);
+                    }
+                };
+            }
+        };
+
+        RecoveryManager failingManager = new RecoveryManager(failingIO, failDir, options);
+        assertThatThrownBy(failingManager::recover)
+                .isInstanceOfSatisfying(StorageException.class, e -> {
+                    assertThat(e.code()).isEqualTo(ErrorCode.IO);
+                    assertThat(e.getSuppressed()).hasSize(3);
+                });
+    }
 }

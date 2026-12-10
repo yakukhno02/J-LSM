@@ -16,6 +16,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,12 +36,9 @@ class FaultInjectionMatrixTest {
         return b == null ? null : new String(b, StandardCharsets.UTF_8);
     }
 
-    @ParameterizedTest
-    @ValueSource(longs = {1, 2, 3, 4, 5, 8, 10, 15})
-    @DisplayName("Failure on N-th I/O call results in clean rejection and safe recovery")
-    void testFailureOnNthIoCall(long nthCall) throws Exception {
-        Path testDir = Files.createTempDirectory(tempDir, "nth-io-" + nthCall + "-");
-        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
+    @Test
+    @DisplayName("Failure on N-th I/O call (1..50) recovers every acknowledged write cleanly")
+    void testFailureOnNthIoCall() throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
         DatabaseOptions options = new DatabaseOptions(
                 DurabilityMode.SYNC,
@@ -50,32 +50,41 @@ class FaultInjectionMatrixTest {
                 defaults.maxLiveTables()
         );
 
-        // Pre-populate with consistent baseline data
-        try (KVDatabase db = KVDatabase.open(testDir, options)) {
-            db.put(bytes("baseline_k"), bytes("baseline_v"));
-            db.sync();
-        }
+        for (long nthCall = 1L; nthCall <= 50L; nthCall++) {
+            Path testDir = Files.createTempDirectory(tempDir, "nth-io-" + nthCall + "-");
+            FaultInjectingStorage faultStorage = new FaultInjectingStorage();
 
-        // Open with fault injection enabled on N-th I/O call
-        faultStorage.failOnNthIoCall(nthCall);
+            Map<String, String> model = new LinkedHashMap<>();
+            try (KVDatabase db = KVDatabase.open(testDir, options)) {
+                db.put(bytes("baseline_k"), bytes("baseline_v"));
+                db.sync();
+                model.put("baseline_k", "baseline_v");
+            }
 
-        try {
-            RecoveryResult recoveryResult = new RecoveryManager(faultStorage, testDir, options).recover();
-            try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, recoveryResult)) {
-                for (int i = 0; i < 10; i++) {
-                    engine.put(bytes("key_" + i), bytes("val_" + i));
+            faultStorage.failOnNthIoCall(nthCall);
+            try {
+                RecoveryResult recoveryResult = new RecoveryManager(faultStorage, testDir, options).recover();
+                try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, recoveryResult)) {
+                    for (int i = 0; i < 10; i++) {
+                        String k = "key_" + i;
+                        String v = "val_" + i;
+                        engine.put(bytes(k), bytes(v));
+                        model.put(k, v);
+                    }
+                    engine.awaitBackgroundTasks();
+                }
+            } catch (StorageException e) {
+                assertThat(e.code()).isIn(ErrorCode.IO, ErrorCode.CORRUPTION, ErrorCode.LOCKED, ErrorCode.POISONED);
+            }
+
+            faultStorage.reset();
+            try (KVDatabase recovered = KVDatabase.open(testDir, options)) {
+                for (Map.Entry<String, String> entry : model.entrySet()) {
+                    assertThat(asString(recovered.get(bytes(entry.getKey()))))
+                            .as("Acknowledged key %s on nthCall=%d must be preserved", entry.getKey(), nthCall)
+                            .isEqualTo(entry.getValue());
                 }
             }
-        } catch (StorageException e) {
-            // Expected I/O or corruption failure triggered by fault injector
-            assertThat(e.code()).isIn(ErrorCode.IO, ErrorCode.CORRUPTION, ErrorCode.LOCKED, ErrorCode.POISONED);
-        }
-
-        // After fault reset, recovery must cleanly recover or identify clean state
-        faultStorage.reset();
-        try (KVDatabase recovered = KVDatabase.open(testDir, options)) {
-            // Baseline data must always be preserved
-            assertThat(asString(recovered.get(bytes("baseline_k")))).isEqualTo("baseline_v");
         }
     }
 
@@ -299,54 +308,116 @@ class FaultInjectionMatrixTest {
     }
 
     @Test
-    @DisplayName("Engine compaction MANIFEST failure preserves old live tables and recovers cleanly on reopen")
+    @DisplayName("Pre-commit compaction build failure cleans up outputs and allows subsequent compaction; post-commit syncDirectory failure poisons engine cleanly")
     void testCompactionManifestFailureRecoversCleanly() throws Exception {
-        Path testDir = Files.createTempDirectory(tempDir, "compact-manifest-fail-");
-        FaultInjectingStorage faultStorage = new FaultInjectingStorage();
-        DatabaseOptions options = DatabaseOptions.defaults()
+        // 1. Pre-commit failure (createNew fails before MANIFEST commit) leaves inputs intact, does not poison, and retries cleanly
+        Path preCommitDir = Files.createTempDirectory(tempDir, "compact-precommit-fail-");
+        FaultInjectingStorage preStorage = new FaultInjectingStorage();
+        DatabaseOptions opts = DatabaseOptions.defaults()
                 .withDurabilityMode(DurabilityMode.SYNC)
-                .withMemtableBytes(256L)
-                .withCompactionTrigger(2);
+                .withMemtableBytes(16_384L)
+                .withCompactionTrigger(10);
 
-        RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
-        try (DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec)) {
+        RecoveryResult preRec = new RecoveryManager(preStorage, preCommitDir, opts).recover();
+        try (DefaultStorageEngine engine = new DefaultStorageEngine(preStorage, preCommitDir, opts, preRec)) {
+            for (int b = 0; b < 2; b++) {
+                for (int i = 0; i < 6; i++) {
+                    engine.put(bytes("pk_" + b + "_" + i), bytes("val_" + b + "_" + i + "_" + "x".repeat(40)));
+                }
+                engine.rotateMemTable();
+                engine.flushImmutableMemTable();
+            }
+            assertThat(engine.liveTables()).hasSize(2);
+
+            preStorage.failOnCreateNew(true);
+            assertThatThrownBy(() -> engine.performCompaction(true))
+                    .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+            preStorage.reset();
+
+            // Retry succeeds cleanly without poisoning
+            engine.performCompaction(true);
+            assertThat(engine.liveTables()).hasSize(1);
+            assertThat(asString(engine.get(bytes("pk_0_0")))).startsWith("val_0_0_");
+            assertThat(asString(engine.get(bytes("pk_1_5")))).startsWith("val_1_5_");
+        }
+
+        // 2. Post-commit directory sync failure deterministically throws POISONED (with compactionTrigger=10 so no bg compaction steals isCompacting)
+        Path postCommitDir = Files.createTempDirectory(tempDir, "compact-manifest-fail-");
+        FaultInjectingStorage postStorage = new FaultInjectingStorage();
+        RecoveryResult postRec = new RecoveryManager(postStorage, postCommitDir, opts).recover();
+        DefaultStorageEngine poisoned = new DefaultStorageEngine(postStorage, postCommitDir, opts, postRec);
+        for (int b = 0; b < 2; b++) {
             for (int i = 0; i < 6; i++) {
-                engine.put(bytes("ck_" + i), bytes("val_" + i + "_" + "x".repeat(40)));
+                poisoned.put(bytes("ck_" + b + "_" + i), bytes("val_" + b + "_" + i + "_" + "x".repeat(40)));
             }
-            engine.rotateMemTable();
-            engine.flushImmutableMemTable();
-            // Wait for any background compaction triggered by flushes so we start from known live tables
-            engine.awaitBackgroundTasks();
+            poisoned.rotateMemTable();
+            poisoned.flushImmutableMemTable();
+        }
+        assertThat(poisoned.liveTables()).hasSize(2);
 
-            // Write two more flushed tables without background compaction
-            for (int i = 6; i < 12; i++) {
-                engine.put(bytes("ck_" + i), bytes("val_" + i + "_" + "x".repeat(40)));
+        List<Path> beforeSstFiles;
+        try (var stream = Files.list(postCommitDir)) {
+            beforeSstFiles = stream.filter(p -> p.getFileName().toString().endsWith(".sst")).toList();
+        }
+        assertThat(beforeSstFiles).hasSize(2);
+
+        // Pre-commit syncDirectory failure (#1 in buildSplit) rejects with IO and leaves engine usable
+        postStorage.failOnSyncDirectory(true);
+        assertThatThrownBy(() -> poisoned.performCompaction(true))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
+        postStorage.reset();
+        assertThat(asString(poisoned.get(bytes("ck_0_0")))).startsWith("val_0_0_");
+        poisoned.close();
+
+        // Post-commit MANIFEST directory sync failure (#2 in performCompaction: #1=sst sync, #2=commitManifest sync) -> POISONED
+        Path poisonDir = Files.createTempDirectory(tempDir, "compact-manifest-poison-");
+        java.util.concurrent.atomic.AtomicInteger dirSyncCount = new java.util.concurrent.atomic.AtomicInteger();
+        io.jlsm.internal.io.StandardStorageIO baseIo = new io.jlsm.internal.io.StandardStorageIO();
+        java.util.concurrent.atomic.AtomicBoolean armSecondSyncFail = new java.util.concurrent.atomic.AtomicBoolean(false);
+        io.jlsm.internal.io.StorageIO manifestSyncFailIo = new io.jlsm.internal.io.StorageIO() {
+            @Override public io.jlsm.internal.io.ChannelIO openRead(Path file) throws java.io.IOException { return baseIo.openRead(file); }
+            @Override public io.jlsm.internal.io.ChannelIO createNew(Path file) throws java.io.IOException { return baseIo.createNew(file); }
+            @Override public io.jlsm.internal.io.ChannelIO openReadWrite(Path file) throws java.io.IOException { return baseIo.openReadWrite(file); }
+            @Override public void atomicMove(Path s, Path t) throws java.io.IOException { baseIo.atomicMove(s, t); }
+            @Override public void syncDirectory(Path d) throws java.io.IOException {
+                if (armSecondSyncFail.get() && dirSyncCount.incrementAndGet() == 2) {
+                    throw new java.io.IOException("simulated post-commit MANIFEST syncDirectory failure");
+                }
+                baseIo.syncDirectory(d);
             }
-            engine.rotateMemTable();
-            engine.flushImmutableMemTable();
-
-            int tablesBefore = engine.liveTables().size();
-            assertThat(tablesBefore).isGreaterThanOrEqualTo(1);
-
-            // Fail the directory sync / manifest commit phase during compaction:
-            // compactor buildSplit creates output sst (atomicMove #1), then engine commits MANIFEST and syncs directory.
-            faultStorage.failOnSyncDirectory(true);
-            try {
-                engine.performCompaction(true);
-            } catch (StorageException expected) {
-                assertThat(expected.code()).isEqualTo(ErrorCode.IO);
-            } finally {
-                faultStorage.reset();
+            @Override public void deleteIfExists(Path f) throws java.io.IOException { baseIo.deleteIfExists(f); }
+            @Override public io.jlsm.internal.io.LockHandle acquireLock(Path f) throws java.io.IOException { return baseIo.acquireLock(f); }
+        };
+        RecoveryResult pRec = new RecoveryManager(manifestSyncFailIo, poisonDir, opts).recover();
+        DefaultStorageEngine poisonedEngine = new DefaultStorageEngine(manifestSyncFailIo, poisonDir, opts, pRec);
+        for (int b = 0; b < 2; b++) {
+            for (int i = 0; i < 6; i++) {
+                poisonedEngine.put(bytes("ck_" + b + "_" + i), bytes("val_" + b + "_" + i + "_" + "x".repeat(40)));
             }
-
-            for (int i = 0; i < 12; i++) {
-                assertThat(asString(engine.get(bytes("ck_" + i)))).startsWith("val_" + i + "_");
+            poisonedEngine.rotateMemTable();
+            poisonedEngine.flushImmutableMemTable();
+        }
+        armSecondSyncFail.set(true);
+        assertThatThrownBy(() -> poisonedEngine.performCompaction(true))
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.POISONED));
+        armSecondSyncFail.set(false);
+        assertThatThrownBy(poisonedEngine::close)
+                .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.POISONED));
+        try (KVDatabase reopenedPoison = KVDatabase.open(poisonDir, opts)) {
+            for (int b = 0; b < 2; b++) {
+                for (int i = 0; i < 6; i++) {
+                    assertThat(asString(reopenedPoison.get(bytes("ck_" + b + "_" + i))))
+                            .startsWith("val_" + b + "_" + i + "_");
+                }
             }
         }
 
-        try (KVDatabase reopened = KVDatabase.open(testDir, options)) {
-            for (int i = 0; i < 12; i++) {
-                assertThat(asString(reopened.get(bytes("ck_" + i)))).startsWith("val_" + i + "_");
+        try (KVDatabase reopened = KVDatabase.open(postCommitDir, opts)) {
+            for (int b = 0; b < 2; b++) {
+                for (int i = 0; i < 6; i++) {
+                    assertThat(asString(reopened.get(bytes("ck_" + b + "_" + i))))
+                            .startsWith("val_" + b + "_" + i + "_");
+                }
             }
         }
     }
