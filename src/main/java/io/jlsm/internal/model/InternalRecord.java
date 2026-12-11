@@ -153,12 +153,6 @@ public sealed interface InternalRecord permits InternalRecord.Put, InternalRecor
             return new RangeTombstone(fromKey, toKey, sequence);
         }
 
-        public boolean covers(ByteKey targetKey, long targetSequence) {
-            return fromKey.compareTo(targetKey) <= 0
-                    && targetKey.compareTo(toKey) < 0
-                    && sequence > targetSequence;
-        }
-
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;

@@ -9,6 +9,7 @@ import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -19,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 
@@ -71,11 +71,12 @@ class DefaultTableHandleTest {
             @Override public long maxSequence() { return 0L; }
             @Override public long recordCount() { return 0L; }
             @Override public long fileSize() { return 0L; }
+            @Override public long indexBytes() { return 0L; }
             @Override public void pin() {}
             @Override public void unpin() {}
             @Override public boolean isClosed() { return false; }
             @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
-            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new ListCursor(List.of()); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return TestSupport.listCursor(List.of()); }
             @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
             @Override public void close() {}
         };
@@ -90,7 +91,7 @@ class DefaultTableHandleTest {
 
         // Without bloom filter enabled -> mightContain() always returns true; pin/unpin closes channel on last unpin
         DefaultSSTableFlusher noBloomFlusher = new DefaultSSTableFlusher(tempDir, storageIO, false);
-        TableMeta noBloomMeta = noBloomFlusher.build(98L, new ListCursor(List.of(put("k1", "v1", 1L))));
+        TableMeta noBloomMeta = noBloomFlusher.build(98L, TestSupport.listCursor(List.of(put("k1", "v1", 1L))));
         java.util.concurrent.atomic.AtomicBoolean chClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
         io.jlsm.internal.io.ChannelIO realNoBloom = storageIO.openRead(noBloomFlusher.sstPath(98L));
         io.jlsm.internal.io.ChannelIO wrapped = new io.jlsm.internal.io.ChannelIO() {
@@ -115,15 +116,11 @@ class DefaultTableHandleTest {
     }
 
     @Test
-    @DisplayName("Fixes: lastKey and rangeTombstones propagate errors cleanly without swallowing or caching partials")
-    void testLastKeyAndRangeTombstonesErrorPropagationAndOpenBounds() throws Exception {
+    @DisplayName("Sets standalone open sequence bounds for empty and non-empty SSTables")
+    void testStandaloneOpenBoundsAndEmptyTable() throws Exception {
         ByteKey kA = ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
-        ByteKey kC = ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8));
-        ByteKey kE = ByteKey.copyOf("e".getBytes(StandardCharsets.UTF_8));
-        ByteKey kZ = ByteKey.copyOf("z".getBytes(StandardCharsets.UTF_8));
 
-        // 1. Empty SSTable: meta==null -> [0, 0] bounds, lastKey() empty, rangeTombstones() empty
-        TableMeta emptyMeta = flusher.build(101L, new ListCursor(List.of()));
+        flusher.build(101L, TestSupport.listCursor(List.of()));
         Path emptyPath = flusher.sstPath(101L);
         try (DefaultTableHandle emptyStandalone = DefaultTableHandle.open(storageIO, emptyPath)) {
             assertThat(emptyStandalone.minSequence()).isZero();
@@ -136,8 +133,7 @@ class DefaultTableHandleTest {
             }
         }
 
-        // Non-empty 3-arg open rejects null meta, while 2-arg uses [0, Long.MAX_VALUE]
-        TableMeta nonEmptyMeta = flusher.build(102L, new ListCursor(List.of(put("b", "v", 10L))));
+        flusher.build(102L, TestSupport.listCursor(List.of(put("b", "v", 10L))));
         Path nonEmptyPath = flusher.sstPath(102L);
         assertThatThrownBy(() -> DefaultTableHandle.open(storageIO, nonEmptyPath, null))
                 .isInstanceOf(NullPointerException.class);
@@ -145,8 +141,16 @@ class DefaultTableHandleTest {
             assertThat(nonEmptyStandalone.minSequence()).isZero();
             assertThat(nonEmptyStandalone.maxSequence()).isEqualTo(Long.MAX_VALUE);
         }
+    }
 
-        // 2. Multi-block SSTable with RangeDelete: transient IOException must NOT cache partial tombstones
+    @Test
+    @DisplayName("Propagates transient I/O errors in rangeTombstones and lastKey without caching partial state")
+    void testRangeTombstonesAndLastKeyTransientIoPropagationWithoutPartialCache() throws Exception {
+        ByteKey kA = ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
+        ByteKey kC = ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8));
+        ByteKey kE = ByteKey.copyOf("e".getBytes(StandardCharsets.UTF_8));
+        ByteKey kZ = ByteKey.copyOf("z".getBytes(StandardCharsets.UTF_8));
+
         List<InternalRecord> records = new ArrayList<>();
         records.add(InternalRecord.rangeDelete(kA, kC, 1L));
         for (int i = 0; i < 120; i++) {
@@ -155,7 +159,7 @@ class DefaultTableHandleTest {
         records.add(InternalRecord.rangeDelete(kE, kZ, 200L));
         records.sort(java.util.Comparator.comparing(InternalRecord::key));
 
-        TableMeta rangeMeta = flusher.build(103L, new ListCursor(records));
+        TableMeta rangeMeta = flusher.build(103L, TestSupport.listCursor(records));
         Path rangePath = flusher.sstPath(103L);
         io.jlsm.internal.io.ChannelIO realCh = storageIO.openRead(rangePath);
         java.util.concurrent.atomic.AtomicInteger dataReads = new java.util.concurrent.atomic.AtomicInteger();
@@ -185,13 +189,11 @@ class DefaultTableHandleTest {
             assertThatThrownBy(h::rangeTombstones)
                     .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
 
-            // Clear transient error and retry: must return ALL 2 range tombstones (not an incomplete cached list)
             failSecondBlockRead.set(false);
-            List<io.jlsm.internal.model.RangeTombstone> tombstones = h.rangeTombstones();
+            List<RangeTombstone> tombstones = h.rangeTombstones();
             assertThat(tombstones).hasSize(2);
             assertThat(h.rangeTombstones()).isSameAs(tombstones).hasSize(2);
 
-            // Check lastKey() propagates IOException and caches once read succeeds
             failAllDataReads.set(true);
             assertThatThrownBy(h::lastKey)
                     .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.IO));
@@ -204,15 +206,28 @@ class DefaultTableHandleTest {
 
             failAllDataReads.set(false);
             assertThat(h.lastKey()).isPresent();
-            assertThat(h.lastKey()).isPresent(); // cached hit
+            assertThat(h.lastKey()).isPresent();
         }
+    }
 
-        // 3. Corrupted last data block CRC: both lastKey() and rangeTombstones() throw CORRUPTION (no fallback!)
+    @Test
+    @DisplayName("Throws CORRUPTION from lastKey and rangeTombstones when last data block CRC or record count is corrupt")
+    void testCorruptedLastDataBlockThrowsCorruptionOnLastKeyAndRangeTombstones() throws Exception {
+        ByteKey kA = ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8));
+        ByteKey kC = ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8));
+        List<InternalRecord> records = new ArrayList<>();
+        records.add(InternalRecord.rangeDelete(kA, kC, 1L));
+        for (int i = 0; i < 120; i++) {
+            records.add(put(String.format("m-%04d", i), "payload-val-" + i, i + 2L));
+        }
+        records.sort(java.util.Comparator.comparing(InternalRecord::key));
+
+        TableMeta rangeMeta = flusher.build(103L, TestSupport.listCursor(records));
         Path corruptPath = tempDir.resolve("000104.sst");
-        java.nio.file.Files.copy(rangePath, corruptPath);
-        try (io.jlsm.internal.io.ChannelIO rw = storageIO.openReadWrite(corruptPath)) {
-            // Corrupt CRC byte at end of last data block (right before bloom/index)
-            Footer f = DefaultTableHandle.open(storageIO, corruptPath, rangeMeta).footer();
+        Files.copy(flusher.sstPath(103L), corruptPath);
+        try (io.jlsm.internal.io.ChannelIO rw = storageIO.openReadWrite(corruptPath);
+             DefaultTableHandle openMeta = DefaultTableHandle.open(storageIO, corruptPath, rangeMeta)) {
+            Footer f = openMeta.footer();
             long lastBlockCrcPos = SSTableHeader.HEADER_SIZE + (long) f.blockCount() * DataBlockEncoder.BLOCK_SIZE - 1L;
             java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(1);
             rw.read(b, lastBlockCrcPos);
@@ -227,7 +242,6 @@ class DefaultTableHandleTest {
                     .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
         }
 
-        // Zero-record block corruption on lastKey()
         byte[] emptyBlockFile = buildSyntheticSstable(1, 0, SSTableHeader.HEADER_SIZE + 4096L, 0L);
         byte[] zeroRecordBlock = new byte[DataBlockEncoder.BLOCK_SIZE];
         java.nio.ByteBuffer zb = java.nio.ByteBuffer.wrap(zeroRecordBlock).order(java.nio.ByteOrder.BIG_ENDIAN);
@@ -291,7 +305,7 @@ class DefaultTableHandleTest {
                 .isInstanceOfSatisfying(StorageException.class, e -> assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION));
 
         // Cursor edge cases: inverted bounds, key < firstKey, current before/after EOF, double close, closed errors
-        TableMeta meta = flusher.build(105L, new ListCursor(List.of(put("b", "2", 1L), put("d", "4", 2L))));
+        TableMeta meta = flusher.build(105L, TestSupport.listCursor(List.of(put("b", "2", 1L), put("d", "4", 2L))));
         try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(105L), meta)) {
             assertThat(handle.get(ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8)))).isEmpty();
 
@@ -412,7 +426,7 @@ class DefaultTableHandleTest {
             records.add(put(String.format("k-%04d", i), String.format("val-%04d", i), 1000L + i));
         }
 
-        TableMeta meta = flusher.build(10L, new ListCursor(records));
+        TableMeta meta = flusher.build(10L, TestSupport.listCursor(records));
 
         try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(10L), meta)) {
             assertThat(handle.id()).isEqualTo(10L);
@@ -462,7 +476,7 @@ class DefaultTableHandleTest {
     @Test
     @DisplayName("Pinning refCount keeps handle open while cursor is active")
     void testPinningKeepsHandleOpen() throws Exception {
-        TableMeta meta = flusher.build(20L, new ListCursor(List.of(put("a", "1", 1L))));
+        TableMeta meta = flusher.build(20L, TestSupport.listCursor(List.of(put("a", "1", 1L))));
         DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(20L), meta);
 
         RecordCursor cursor = handle.scan(null, null);
@@ -498,7 +512,7 @@ class DefaultTableHandleTest {
     @Test
     @DisplayName("Accessors header(), footer(), sparseIndex(), and mightContain() return expected metadata")
     void testAccessorsAndDefaultTableHandleMethods() throws Exception {
-        TableMeta meta = flusher.build(30L, new ListCursor(List.of(put("k1", "v1", 5L))));
+        TableMeta meta = flusher.build(30L, TestSupport.listCursor(List.of(put("k1", "v1", 5L))));
         try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(30L), meta)) {
             assertThat(handle.header()).isNotNull();
             assertThat(handle.header().fileId()).isEqualTo(30L);
@@ -516,7 +530,7 @@ class DefaultTableHandleTest {
     void testPointLookupSameKeySpanningBlockBoundary() throws Exception {
         String huge = "V".repeat(4050);
         // Put("k_dup"@10) fills block 0 (8 + 17 + 5 + 4050 = 4080 <= 4092B); RangeDelete("k_dup".."z"@5) overflows into block 1 whose firstKey is "k_dup"
-        TableMeta meta = flusher.build(31L, new ListCursor(List.of(
+        TableMeta meta = flusher.build(31L, TestSupport.listCursor(List.of(
                 put("k_dup", huge, 10L),
                 InternalRecord.rangeDelete(key("k_dup"), key("z"), 5L)
         )));
@@ -530,34 +544,6 @@ class DefaultTableHandleTest {
         }
     }
 
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
-    }
-
     @Test
     @DisplayName("Kills DefaultTableHandle refcount, block-skip break, higher-seq duplicate key, SingleTableCursor boundary, and closeChannel error mutants")
     void testHandleRefCountBlockBreakAndCursorBoundaries() throws Exception {
@@ -568,7 +554,7 @@ class DefaultTableHandleTest {
         // block 0: "b"@10, "k_dup"@10
         // block 1: "k_dup"@20 (higher seq across block boundary!), "m"@5
         // block 2: "z"@1
-        TableMeta multiMeta = noBloom.build(50L, new ListCursor(List.of(
+        TableMeta multiMeta = noBloom.build(50L, TestSupport.listCursor(List.of(
                 put("b", pad, 10L),
                 put("k_dup", pad, 10L),
                 put("k_dup", pad, 20L),

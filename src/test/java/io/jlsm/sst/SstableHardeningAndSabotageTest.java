@@ -45,6 +45,10 @@ class SstableHardeningAndSabotageTest {
     @DisplayName("Sabotage 23: manual golden SSTable with 156B Bloom + RangeTombstone validates independently and rejects any byte flip in Bloom block")
     void testManualGoldenSstBloom156AndSabotage23() throws Exception {
         byte[] golden = buildManualGoldenSst(77L);
+        try (var fixtureStream = SstableHardeningAndSabotageTest.class.getResourceAsStream("/fixtures/sstable-bloom-range.bin")) {
+            assertThat(fixtureStream).as("Golden resource /fixtures/sstable-bloom-range.bin must exist").isNotNull();
+            assertThat(fixtureStream.readAllBytes()).isEqualTo(golden);
+        }
         int bloomOffset = 32 + 4096;
         int bloomLength = 156;
 

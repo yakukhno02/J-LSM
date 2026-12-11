@@ -89,3 +89,37 @@
    - `formatVersion`: 1 (`0x00000001`)
    - `magic`: `0x4A4C534D` (ASCII "JLSM")
    - **Footer CRC32 (над першими 36 байтами підніжжя):** `0xEEC0FA42` (записано у зміщення 4192..4195)
+
+---
+
+## 3. `sstable-bloom-range.bin` (Розмір: 4353 байтів)
+
+Розширений еталонний SSTable (перевіряється в `SstableHardeningAndSabotageTest`), який окрім 1 блоку даних містить блок фільтра Блума (`156 B`) та `RANGE_DELETE`-томбстоун:
+
+1. **Common Header (32 байти, зміщення 0..31):**
+   - Magic: `0x4A535354` (ASCII "JSST")
+   - Version: 1, File ID: `77L` (`0x000000000000004D`), Block Size: `4096`
+   - Flags (`reserved`): `0x00000003` (`FLAG_RANGE_TOMBSTONES_KNOWN | FLAG_HAS_RANGE_TOMBSTONES`)
+   - Header Size: `32` (`0x00000020`)
+   - **Header CRC32 (над 0..27):** `0x16CB818C`
+
+2. **Data Block 0 (4096 байтів, зміщення 32..4127):**
+   - `recordCount`: `3`, `usedBytes`: `82` (`0x00000052`)
+   - **Record 1 (PUT):** seq `10L`, key `"apple"`, value `"red"` (`0x00`)
+   - **Record 2 (RANGE_DELETE):** seq `20L`, `fromKey` `"cherry"`, `toKey` `"grape"` (`0x02`)
+   - **Record 3 (DELETE):** seq `30L`, key `"pear"`, empty value (`0x01`)
+   - **Data Block CRC32 (над байтами 32..4123):** `0xFB661395`
+
+3. **BloomFilter Block (156 байтів, зміщення 4128..4283):**
+   - Magic: `0x4A424C4D` (ASCII "JBLM"), Version: `1`, `hashCount`: `7`, `wordCount`: `16` (`1024` біти), `insertedCount`: `2` (`"apple"`, `"pear"`)
+   - **Bloom CRC32 (над байтами 4128..4279):** `0xBEEED00A`
+
+4. **Sparse Index Block (29 байтів, зміщення 4284..4312):**
+   - `blockCount`: `1`, `blockOffset`: `32L`, `blockSize`: `4096`, `firstKeyLen`: `5`, `firstKey`: `"apple"`
+   - **Index CRC32 (над байтами 4284..4308):** `0xA2B460A2`
+
+5. **Footer (40 байтів, зміщення 4313..4352):**
+   - `indexOffset`: `4284L` (`0x00000000000010BC`)
+   - `indexLength`: `29L` (`0x000000000000001D`)
+   - `totalRecordCount`: `3L`, `blockCount`: `1`, `formatVersion`: `1`, `magic`: `0x4A4C534D` ("JLSM")
+   - **Footer CRC32 (над байтами 4313..4348):** `0x3E94F781`

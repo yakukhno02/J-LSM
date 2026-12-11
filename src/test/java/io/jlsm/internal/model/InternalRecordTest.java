@@ -82,9 +82,9 @@ class InternalRecordTest {
         assertThat(rd.key()).isEqualTo(k1);
         assertThat(rd.fromKey()).isEqualTo(k1);
         assertThat(rd.toKey()).isEqualTo(k2);
-        assertThat(rd.covers(ByteKey.copyOf(new byte[]{3}), 5L)).isTrue();
-        assertThat(rd.covers(ByteKey.copyOf(new byte[]{3}), 15L)).isFalse();
-        assertThat(rd.covers(ByteKey.copyOf(new byte[]{5}), 5L)).isFalse();
+        assertThat(rd.toRangeTombstone().covers(ByteKey.copyOf(new byte[]{3}), 5L)).isTrue();
+        assertThat(rd.toRangeTombstone().covers(ByteKey.copyOf(new byte[]{3}), 15L)).isFalse();
+        assertThat(rd.toRangeTombstone().covers(ByteKey.copyOf(new byte[]{5}), 5L)).isFalse();
 
         assertThatThrownBy(() -> InternalRecord.rangeDelete(k2, k1, 10L))
                 .isInstanceOf(IllegalArgumentException.class);

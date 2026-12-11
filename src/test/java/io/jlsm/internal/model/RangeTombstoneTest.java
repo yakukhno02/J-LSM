@@ -96,11 +96,9 @@ class RangeTombstoneTest {
         assertThat(rd1.kind()).isEqualTo(RecordKind.RANGE_DELETE);
         assertThat(rd1.key()).isEqualTo(k1);
         assertThat(rd1.value()).isEqualTo(k2.bytes());
-        assertThat(rd1.covers(k1, 4L)).isTrue();
-        assertThat(rd1.covers(k1, 5L)).isFalse();
-        assertThat(rd1.covers(k2, 4L)).isFalse();
-        assertThat(rd1.covers(k1, 6L)).isFalse();
         assertThat(rd1.toRangeTombstone()).isEqualTo(new RangeTombstone(k1, k2, 5L));
+        assertThat(RangeTombstone.containsKey(k1, k2, k1)).isTrue();
+        assertThat(RangeTombstone.containsKey(k1, k2, k2)).isFalse();
 
         assertThat(rd1).isEqualTo(rd1);
         assertThat(rd1).isEqualTo(rdSame);

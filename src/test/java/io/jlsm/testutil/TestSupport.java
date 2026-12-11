@@ -45,6 +45,16 @@ public final class TestSupport {
             long minSeq,
             long maxSeq,
             long recordCount,
+            long fileSize
+    ) {
+        return stubTable(id, minSeq, maxSeq, recordCount, fileSize, null, null);
+    }
+
+    public static TableHandle stubTable(
+            long id,
+            long minSeq,
+            long maxSeq,
+            long recordCount,
             long fileSize,
             String firstKey,
             String lastKey
@@ -55,6 +65,7 @@ public final class TestSupport {
             @Override public long maxSequence() { return maxSeq; }
             @Override public long recordCount() { return recordCount; }
             @Override public long fileSize() { return fileSize; }
+            @Override public long indexBytes() { return 0L; }
             @Override public void pin() {}
             @Override public void unpin() {}
             @Override public boolean isClosed() { return false; }

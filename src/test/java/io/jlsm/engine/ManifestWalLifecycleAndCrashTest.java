@@ -44,8 +44,15 @@ class ManifestWalLifecycleAndCrashTest {
         Files.createDirectories(dst);
         try (var stream = Files.list(src)) {
             for (Path p : (Iterable<Path>) stream::iterator) {
+                if (p.getFileName().toString().endsWith(".tmp")) {
+                    continue;
+                }
                 if (Files.isRegularFile(p)) {
-                    Files.copy(p, dst.resolve(p.getFileName()));
+                    try {
+                        Files.copy(p, dst.resolve(p.getFileName()));
+                    } catch (java.nio.file.NoSuchFileException ignored) {
+                        // File was atomically replaced/deleted by concurrent background maintenance.
+                    }
                 }
             }
         }

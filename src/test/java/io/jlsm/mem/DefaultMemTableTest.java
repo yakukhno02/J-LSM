@@ -44,6 +44,12 @@ class DefaultMemTableTest {
         java.util.List<InternalRecord> inserted = new java.util.ArrayList<>();
         MemTable minimal = new MemTable() {
             @Override public long insert(ByteKey key, InternalRecord record) { inserted.add(record); return 1L; }
+            @Override public long insert(ByteKey key, InternalRecord record, long maxOpenSnapshotSeq) { return insert(key, record); }
+            @Override public long pruneHistory(long[] sortedOpenSnapshotSeqs) { return 0L; }
+            @Override public long recomputeByteSize() { return byteSize(); }
+            @Override public long deleteRange(ByteKey fromKey, ByteKey toKey, long sequence) {
+                return insert(fromKey, InternalRecord.rangeDelete(fromKey, toKey, sequence));
+            }
             @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.of(putRecord("k", "v", 1L)); }
             @Override public Optional<InternalRecord> get(ByteKey key, long maxSequence) { return get(key); }
             @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { return new DefaultMemTable().scan(fromKey, toKey); }

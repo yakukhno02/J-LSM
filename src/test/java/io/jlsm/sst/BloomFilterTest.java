@@ -9,6 +9,7 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -19,7 +20,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -292,7 +292,7 @@ class BloomFilterTest {
                 InternalRecord.of(key("apple"), "v1".getBytes(StandardCharsets.UTF_8), RecordKind.PUT, 1L),
                 InternalRecord.of(key("zebra"), "v2".getBytes(StandardCharsets.UTF_8), RecordKind.PUT, 2L)
         );
-        TableMeta meta = flusher.build(1L, new ListCursor(records));
+        TableMeta meta = flusher.build(1L, TestSupport.listCursor(records));
         Path sstPath = flusher.sstPath(1L);
 
         AtomicInteger blockReads = new AtomicInteger();
@@ -351,33 +351,5 @@ class BloomFilterTest {
             assertThat(hit).isPresent();
             assertThat(blockReads.get()).isEqualTo(1);
         }
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
     }
 }

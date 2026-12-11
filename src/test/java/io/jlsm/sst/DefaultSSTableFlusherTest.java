@@ -10,6 +10,7 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -21,7 +22,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,7 +66,7 @@ class DefaultSSTableFlusherTest {
         );
 
         DefaultSSTableFlusher legacyFlusher = new DefaultSSTableFlusher(tempDir, standardStorage, false);
-        TableMeta meta = legacyFlusher.build(1L, new ListRecordCursor(records));
+        TableMeta meta = legacyFlusher.build(1L, TestSupport.listCursor(records));
 
         assertThat(meta.tableId()).isEqualTo(1L);
         assertThat(meta.minSeq()).isEqualTo(1L);
@@ -99,7 +99,7 @@ class DefaultSSTableFlusherTest {
             ));
         }
 
-        TableMeta meta = flusher.build(2L, new ListRecordCursor(records));
+        TableMeta meta = flusher.build(2L, TestSupport.listCursor(records));
 
         assertThat(meta.tableId()).isEqualTo(2L);
         assertThat(meta.minSeq()).isEqualTo(100L);
@@ -140,7 +140,7 @@ class DefaultSSTableFlusherTest {
     @Test
     @DisplayName("Empty cursor creates valid minimal SSTable with 0 records")
     void testEmptyCursor() throws Exception {
-        TableMeta meta = flusher.build(3L, new ListRecordCursor(List.of()));
+        TableMeta meta = flusher.build(3L, TestSupport.listCursor(List.of()));
 
         assertThat(meta.tableId()).isEqualTo(3L);
         assertThat(meta.minSeq()).isEqualTo(0L);
@@ -187,7 +187,7 @@ class DefaultSSTableFlusherTest {
                 )
         );
 
-        assertThatThrownBy(() -> flusher.build(4L, new ListRecordCursor(records)))
+        assertThatThrownBy(() -> flusher.build(4L, TestSupport.listCursor(records)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not sorted in ascending order");
 
@@ -199,7 +199,7 @@ class DefaultSSTableFlusherTest {
     @Test
     @DisplayName("Rejects negative fileId")
     void testRejectsNegativeFileId() {
-        assertThatThrownBy(() -> flusher.build(-1L, new ListRecordCursor(List.of())))
+        assertThatThrownBy(() -> flusher.build(-1L, TestSupport.listCursor(List.of())))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("fileId cannot be negative");
     }
@@ -222,7 +222,7 @@ class DefaultSSTableFlusherTest {
         // Fail after writing 100 bytes (header + partial data block)
         faultStorage.failAfterBytesWritten(100);
 
-        assertThatThrownBy(() -> faultFlusher.build(5L, new ListRecordCursor(records)))
+        assertThatThrownBy(() -> faultFlusher.build(5L, TestSupport.listCursor(records)))
                 .isInstanceOfSatisfying(StorageException.class, e -> {
                     assertThat(e.code()).isEqualTo(ErrorCode.IO);
                 });
@@ -249,48 +249,12 @@ class DefaultSSTableFlusherTest {
                 )
         );
 
-        assertThatThrownBy(() -> faultFlusher.build(6L, new ListRecordCursor(records)))
+        assertThatThrownBy(() -> faultFlusher.build(6L, TestSupport.listCursor(records)))
                 .isInstanceOfSatisfying(StorageException.class, e -> {
                     assertThat(e.code()).isEqualTo(ErrorCode.IO);
                 });
 
         assertThat(Files.exists(faultFlusher.tmpPath(6L))).isFalse();
         assertThat(Files.exists(faultFlusher.sstPath(6L))).isFalse();
-    }
-
-    private static final class ListRecordCursor implements RecordCursor {
-        private final Iterator<InternalRecord> iterator;
-        private InternalRecord current;
-        private boolean closed;
-
-        ListRecordCursor(List<InternalRecord> records) {
-            this.iterator = records.iterator();
-        }
-
-        @Override
-        public boolean advance() throws StorageException {
-            if (closed) {
-                throw new StorageException(ErrorCode.CLOSED, "Cursor is closed");
-            }
-            if (iterator.hasNext()) {
-                current = iterator.next();
-                return true;
-            }
-            current = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (current == null) {
-                throw new IllegalStateException("Cursor current() called before advance or after EOF");
-            }
-            return current;
-        }
-
-        @Override
-        public void close() {
-            closed = true;
-        }
     }
 }

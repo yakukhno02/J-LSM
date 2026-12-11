@@ -58,15 +58,11 @@ class MemoryConstraintTest {
                 .isEqualTo(0);
 
         // Verify database is completely valid and readable after reopening
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.BUFFERED,
-                1024L * 1024,
-                4,
-                4,
-                4L * 1024 * 1024,
-                16L * 1024 * 1024,
-                16
-        );
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(1024L * 1024)
+                .withMaxSnapshotBytes(4L * 1024 * 1024)
+                .withMaxIndexBytes(16L * 1024 * 1024);
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             // Verify spot checks across key space
@@ -117,15 +113,11 @@ class MemoryConstraintTest {
             try {
                 Path dbPath = Path.of(args[0]);
 
-                DatabaseOptions options = new DatabaseOptions(
-                        DurabilityMode.BUFFERED,
-                        1024L * 1024, // 1MB MemTable
-                        4,
-                        4,
-                        4L * 1024 * 1024,
-                        16L * 1024 * 1024,
-                        16
-                );
+                DatabaseOptions options = DatabaseOptions.defaults()
+                        .withDurabilityMode(DurabilityMode.BUFFERED)
+                        .withMemtableBytes(1024L * 1024)
+                        .withMaxSnapshotBytes(4L * 1024 * 1024)
+                        .withMaxIndexBytes(16L * 1024 * 1024);
 
                 byte[] payload = new byte[2000]; // 2 KB payload per record (within 4063B block limit)
                 Arrays.fill(payload, (byte) 'X');

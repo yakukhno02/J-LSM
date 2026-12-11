@@ -218,6 +218,7 @@ class CompactionHardeningAndSabotageTest {
             @Override public long maxSequence() { return 2L; }
             @Override public long recordCount() { return 1L; }
             @Override public long fileSize() { return 4096L; }
+            @Override public long indexBytes() { return 0L; }
             @Override public void pin() {}
             @Override public void unpin() {}
             @Override public boolean isClosed() { return false; }

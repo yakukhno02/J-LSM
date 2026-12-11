@@ -1182,9 +1182,16 @@ public final class DefaultStorageEngine implements KVDatabase {
         return pinned;
     }
 
-    private static void unpinTables(List<TableHandle> tables) {
+    private void unpinTables(List<TableHandle> tables) {
+        boolean anyClosed = false;
         for (TableHandle handle : tables) {
             handle.unpin();
+            if (handle.isClosed()) {
+                anyClosed = true;
+            }
+        }
+        if (anyClosed && !obsoleteTables.isEmpty()) {
+            cleanObsoleteTables();
         }
     }
 
@@ -1300,12 +1307,7 @@ public final class DefaultStorageEngine implements KVDatabase {
     private long totalIndexBytesLocked() {
         long total = 0L;
         for (TableHandle handle : liveTables) {
-            if (handle instanceof DefaultTableHandle dth) {
-                total += dth.footer().indexLength();
-                if (dth.bloomFilter() != null) {
-                    total += dth.bloomFilter().serializedSizeBytes();
-                }
-            }
+            total += handle.indexBytes();
         }
         return total;
     }

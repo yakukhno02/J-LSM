@@ -40,15 +40,7 @@ class FaultInjectionMatrixTest {
     @DisplayName("Failure on N-th I/O call (1..50) recovers every acknowledged write cleanly")
     void testFailureOnNthIoCall() throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                256L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L);
 
         for (long nthCall = 1L; nthCall <= 50L; nthCall++) {
             Path testDir = Files.createTempDirectory(tempDir, "nth-io-" + nthCall + "-");
@@ -94,15 +86,7 @@ class FaultInjectionMatrixTest {
         Path testDir = Files.createTempDirectory(tempDir, "torn-write-");
         FaultInjectingStorage faultStorage = new FaultInjectingStorage();
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                256L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L);
 
         RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
         DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec);
@@ -132,15 +116,7 @@ class FaultInjectionMatrixTest {
         Path testDir = Files.createTempDirectory(tempDir, "move-sync-");
         FaultInjectingStorage faultStorage = new FaultInjectingStorage();
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                256L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L);
 
         RecoveryResult rec = new RecoveryManager(faultStorage, testDir, options).recover();
         DefaultStorageEngine engine = new DefaultStorageEngine(faultStorage, testDir, options, rec);

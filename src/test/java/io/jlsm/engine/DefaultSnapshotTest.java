@@ -104,15 +104,9 @@ class DefaultSnapshotTest {
     @Test
     @DisplayName("Snapshot correctly reads across memtable flushes and SSTable compaction")
     void testSnapshotAcrossFlushAndCompaction(@TempDir Path tempDir) throws Exception {
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                1024L, // small memtable: 1 KB
-                2,     // compaction trigger: 2 tables
-                4,
-                8L * 1024 * 1024,
-                32L * 1024 * 1024,
-                16
-        );
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withMemtableBytes(1024L)
+                .withCompactionTrigger(2);
 
         try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             // Write records to force Flush 1, capture Snapshot BEFORE Flush 2 (whose table minSeq > snap.seq)
@@ -185,15 +179,9 @@ class DefaultSnapshotTest {
     @Test
     @DisplayName("Active snapshot pins SSTables and prevents deletion until closed")
     void testActiveSnapshotPreventsObsoleteTableDeletion(@TempDir Path tempDir) throws Exception {
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                512L,
-                2,
-                4,
-                8L * 1024 * 1024,
-                32L * 1024 * 1024,
-                16
-        );
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withMemtableBytes(512L)
+                .withCompactionTrigger(2);
 
         try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 15; i++) {

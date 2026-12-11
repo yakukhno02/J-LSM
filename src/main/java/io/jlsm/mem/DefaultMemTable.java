@@ -2,6 +2,7 @@ package io.jlsm.mem;
 
 import io.jlsm.internal.model.ByteKey;
 import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 
 import java.util.ArrayList;
@@ -74,6 +75,11 @@ public final class DefaultMemTable implements MemTable {
                 ? recordBytes - calculateRecordBytes(key, oldRecord)
                 : recordBytes;
         return account(liveDelta + historyDelta);
+    }
+
+    @Override
+    public long deleteRange(ByteKey fromKey, ByteKey toKey, long sequence) {
+        return insert(fromKey, InternalRecord.rangeDelete(fromKey, toKey, sequence));
     }
 
     @Override
@@ -155,7 +161,7 @@ public final class DefaultMemTable implements MemTable {
         // 1. Find highest sequence matching range tombstone
         InternalRecord.RangeDelete matchingRangeDelete = null;
         for (InternalRecord.RangeDelete rd : rangeTombstones) {
-            if (rd.sequence() <= maxSequence && rd.fromKey().compareTo(key) <= 0 && key.compareTo(rd.toKey()) < 0) {
+            if (rd.sequence() <= maxSequence && RangeTombstone.containsKey(rd.fromKey(), rd.toKey(), key)) {
                 if (matchingRangeDelete == null || rd.sequence() > matchingRangeDelete.sequence()) {
                     matchingRangeDelete = rd;
                 }
