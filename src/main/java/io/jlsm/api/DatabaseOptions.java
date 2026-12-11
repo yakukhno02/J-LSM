@@ -5,6 +5,11 @@ import java.util.Objects;
 /**
  * Immutable configuration options for opening a {@link KVDatabase}.
  *
+ * <p>Uses immutable record {@code with...} copy methods instead of a mutable builder;
+ * every intermediate record validates all invariants eagerly (for example,
+ * {@code maxLiveTables >= compactionTrigger}, so adjust {@code maxLiveTables} before
+ * raising {@code compactionTrigger} above it).
+ *
  * @param durabilityMode      WAL fsync mode ({@link DurabilityMode#SYNC} or {@link DurabilityMode#BUFFERED})
  * @param memtableBytes       flush threshold for the active MemTable in bytes
  * @param compactionTrigger   minimum live SSTable count that triggers compaction
