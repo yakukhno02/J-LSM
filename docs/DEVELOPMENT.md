@@ -28,42 +28,43 @@ J-LSM реалізує спрощене Log-Structured Merge (LSM) дерево.
 
 ```mermaid
 flowchart TD
-    Client["Клієнтський застосунок"] --> API["io.jlsm.api.KVDatabase<br>(put / get / delete / write / scan)"]
-    API --> Engine["StorageEngine (Dev 1)<br>stateLock + lifecycle"]
-      
-    subgraph Dev1Scope["Зона Dev 1: RAM, WAL, Lifecycle & Manifest"]
-        Engine --> WAL["WalWriter / WalReader<br>(Append-only + CRC32)"]
-        Engine --> ActiveMT["Active MemTable<br>(ConcurrentSkipListMap)"]
-        ActiveMT -.->|Freeze при ліміті 4MB| ImmMT["Immutable MemTable"]
-        Engine --> Manifest["ManifestStore<br>(Атомарний каталог live файлів)"]
-        Engine --> Recovery["RecoveryManager<br>(Replay WAL після крашу)"]
+    Client["Клієнтський застосунок"] --> API["io.jlsm.api.KVDatabase (put / get / delete / deleteRange / write / scan / snapshot)"]
+    API --> Engine["DefaultStorageEngine (Dev 1): stateLock + MemoryBudgetManager + lifecycle"]
+
+    subgraph Dev1Scope["Зона Dev 1: RAM, WAL, Snapshots, Lifecycle & Manifest"]
+        Engine --> WAL["WalWriter / WalReader (Append-only + CRC32 + 0x03/0x04)"]
+        Engine --> ActiveMT["Active MemTable (SkipList + MVCC + RangeTombstones)"]
+        ActiveMT -.->|"Freeze при ліміті"| ImmMT["Immutable MemTable"]
+        Engine --> Snap["DefaultSnapshot (MVCC Sequence + Table Pinning)"]
+        Engine --> Manifest["ManifestStore (Атомарний каталог + TableMeta.level)"]
+        Engine --> Recovery["RecoveryManager (Replay WAL після крашу)"]
     end
 
-    subgraph Dev2Scope["Зона Dev 2: Disk I/O, SSTable & Compactor"]
-        Worker["CompactorWorker (Один фоновий потік)"]
-        ImmMT -->|Синхронний Flush при ротації| Flusher["SSTableFlusher<br>(Запис Data Blocks 4KB + Index)"]
+    subgraph Dev2Scope["Зона Dev 2: Disk I/O, SSTable, Merge & Compaction"]
+        ImmMT -->|"Синхронний Flush при ротації"| Flusher["SSTableFlusher (4KB DataBlocks + BloomFilter + SparseIndex)"]
         Flusher --> SSTFiles["SSTable файли (.sst)"]
-        Worker --> Compactor["Compactor Engine<br>(K-Way Merge + Dedup)"]
+        Worker["CompactorWorker (Один фоновий потік)"] --> Planner["CompactionPlanner (SizeTiered / Leveled)"]
+        Planner --> Compactor["DefaultCompactor (K-Way Merge + Dedup + buildSplit)"]
         SSTFiles --> Compactor
         Compactor --> SSTFiles
-        TableReader["TableHandle (Dev 2)<br>(BloomFilter + SparseIndex + Block Loader)"]
+        DiskReader["DiskStorageReader (RangeTombstones + Bloom + Search)"] --> TableReader["TableHandle (pin/unpin + indexBytes + cleanObsoleteTables)"]
         SSTFiles --> TableReader
-        MergeCursor["MergedIterator<br>(PriorityQueue K-Way)"]
+        MergeCursor["DefaultMergedIterator (PriorityQueue + RangeTombstones)"]
     end
 
-    Engine --> Reads["Точковий пошук (get)"]
+    Engine --> Reads["Точковий пошук resolve(key, maxSeq)"]
     Reads --> ActiveMT
     Reads --> ImmMT
-    Reads --> TableReader
+    Reads --> DiskReader
 
-    Engine --> Scans["Діапазонний скан (scan)"]
+    Engine --> Scans["Діапазонний скан (scan / snapshot.scan)"]
     Scans --> ActiveMT
     Scans --> ImmMT
     Scans --> MergeCursor
     TableReader --> MergeCursor
 
     subgraph IOScope["Шар абстракції диска (Dev 2)"]
-        IO["StorageIO / ChannelIO<br>(Підтримка Fault Injection)"]
+        IO["StorageIO / ChannelIO / ChannelIOUtils (Підтримка Fault Injection)"]
     end
 
     WAL --> IO
@@ -662,49 +663,45 @@ public interface CompactionPlanner {
 
 ## 5. Покрокові алгоритми операцій (Execution Workflows)
 
-### 5.1 Алгоритм put(key, value) та delete(key) (Dev 1)
+### 5.1 Алгоритм put(key, value), delete(key) та deleteRange(fromKey, toKey) (Dev 1)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Client as Клієнт
-    participant Engine as StorageEngine
-    participant WAL as WalWriter
+    participant Engine as DefaultStorageEngine
+    participant Budget as MemoryBudgetManager
+    participant WAL as WalLog
     participant MT as Active MemTable
 
-    Client->>Engine: put(key, value)
-    Engine->>Engine: Валідація (key != null, size <= 4063)
-    Engine->>Engine: Захопити stateLock
-      
-    opt approximateSize + delta >= memTableMaxBytes (Потрібна ротація)
-        Engine->>Engine: rotateMemTable() [Active → Immutable + новий WAL + MANIFEST]
-        Engine->>Engine: flushImmutableMemTable() [Синхронний Flush через SSTableFlusher]
-        Engine->>Engine: scheduleCompaction() [Фонове ущільнення за умови тригера]
+    Client->>Engine: put(key, value) / delete / deleteRange
+    Engine->>Engine: Валідація через RecordLimits (<= 4063B)
+    Engine->>Budget: checkBackpressure() + enforceStorageLimits()
+    Engine->>Engine: Захопити stateLock та ensureOpen()
+
+    opt Досягнуто ліміту MemTable / WAL / пам'яті
+        Engine->>Engine: rotateMemTable() [Active -> Immutable + новий WAL + MANIFEST]
+        Engine->>Engine: flushImmutableMemTable() [Синхронний Flush + clean WAL]
+        Engine->>Engine: scheduleCompaction() [За потреби фонове ущільнення]
     end
 
-    Engine->>Engine: seq = ++currentSequence
-    Engine->>WAL: append(seq, PUT, key, value)
-    WAL->>WAL: Розрахувати CRC32 і записати фрейм
-      
+    Engine->>Engine: seq = ++highSequence
+    Engine->>WAL: append(...) / appendRangeDelete(...) + CRC32
     opt durabilityMode == SYNC
         WAL->>WAL: channel.force(false)
     end
 
-    Engine->>MT: insert(ByteKey, InternalRecord(seq))
+    Engine->>MT: insert(ByteKey, InternalRecord(seq), maxOpenSnapshotSeq)
+    Engine->>Budget: update(delta)
     Engine->>Engine: Відпустити stateLock
     Engine-->>Client: void (Успіх)
 ```
 
-1. **Валідація аргументів:** перевірити `key != null`, `value != null` (для put), довжину `key.length + value.length <= 4063`. При порушенні — `IllegalArgumentException`.  
-2. **Захоплення блокування:** `stateLock.lock()`. Перевірити стан `OPEN`.  
-3. **Ротація та синхронний Flush:** після запису (або перед ротацією в `checkAndRotateMemTable()`) перевірити очікуваний розмір Active MemTable відносно `memTableMaxBytes` (4 МБ):  
-   * Заморозити поточну Active MemTable в `immutableMemTable`.  
-   * Закрити старий `WalWriter` (статус `sealed = true`), зарезервувати новий `fileId`, створити новий `.wal` файл і закомітити в `MANIFEST`.  
-   * Створити нову порожню Active MemTable.  
-   * **Синхронно** виконати `flushImmutableMemTable()` (через `SSTableFlusher.build`, оновити `MANIFEST`, очистити `immutableMemTable`, видалити запечатаний `.wal`).  
-   * За необхідності викликати `scheduleCompaction()` для запуску ущільнення у фоновому однопотоковому пулі `Compactor` (паралельні записувачі додатково координуються через `MemoryBudgetManager`).  
-4. **Запис у журнал (WAL):** отримати `seq = ++highSequence`. Сформувати бінарний кадр і записати у файл через `ChannelIO.write()`. Якщо обрано `DurabilityMode.SYNC`, викликати `force(false)`.  
-5. **Оновлення пам'яті:** вставити `InternalRecord` у Active MemTable.  
+1. **Валідація аргументів:** через `RecordLimits` перевірити непорожні ключі, `value != null` (для `put`), `fromKey < toKey` (для `deleteRange`) та сумарний розмір `<= 4063` B до інкременту `sequence`. При порушенні — `IllegalArgumentException`.  
+2. **Контроль тиску та лімітів:** `memoryBudgetManager.checkBackpressure()` та `enforceStorageLimits()` (за потреби примусове ущільнення або `LIMIT_EXCEEDED`).  
+3. **Захоплення блокування та превентивна ротація:** `stateLock.lock()`, `ensureOpen()` і `checkAndRotateMemTable()` — при заповненні `activeMemTable`, активного WAL або тиску пам'яті виконується `rotateMemTable()` (переведення в `immutableMemTable`, відкриття нового `.wal`, коміт `MANIFEST`), синхронний `flushImmutableMemTable()` та `scheduleCompaction()`.  
+4. **Запис у журнал (WAL):** отримати `seq = ++highSequence`, записати бінарний кадр у `.wal` (`force(false)` для `DurabilityMode.SYNC`).  
+5. **Оновлення пам'яті:** вставити `InternalRecord` у `activeMemTable.insert(..., maxOpenSnapshotSequence)` з обліком `historyMap` і оновити `memoryBudgetManager.update(delta)`.  
 6. **Звільнення блокування:** `stateLock.unlock()`.
 
 ### 5.2 Алгоритм write(WriteBatch) (Dev 1 — Scope Extension)
@@ -713,71 +710,60 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     actor Client as Клієнт
-    participant Engine as StorageEngine
+    participant Engine as DefaultStorageEngine
     participant Budget as MemoryBudgetManager
-    participant WAL as WalWriter
+    participant WAL as WalLog
     participant MT as Active MemTable
 
     Client->>Engine: write(batch)
-    Engine->>Engine: Валідація (batch != null, opCount > 0)
-    Engine->>Budget: acquire(batch.byteSize())
-    Engine->>Engine: Захопити stateLock
+    Engine->>Engine: Валідація (DefaultWriteBatch, непорожній)
+    Engine->>Budget: checkBackpressure() + enforceStorageLimits()
+    Engine->>Engine: Захопити stateLock та checkAndRotateMemTable()
     Engine->>Engine: startSeq = highSequence + 1
-    Engine->>Engine: highSequence += batch.operationCount()
-    Engine->>WAL: appendBatch(startSeq, batch)
-    WAL->>WAL: Записати єдиний кадр 0x03 з розрахунком CRC32
-    opt durabilityMode == SYNC
-        WAL->>WAL: channel.force(false)
-    end
-    Engine->>MT: Послідовна вставка всіх записів батчу
+    Engine->>WAL: appendBatch(startSeq, ops) [кадр 0x03 з PUT/DELETE/RANGE_DELETE + CRC32]
+    Engine->>Engine: highSequence += ops.size()
+    Engine->>MT: Послідовне insert(..., maxSnapSeq) + Budget.update(delta)
     Engine->>Engine: checkAndRotateMemTable()
     Engine->>Engine: Відпустити stateLock
     Engine-->>Client: void (Успіх)
 ```
 
-1. **Валідація:** Перевірити `batch != null` та `batch.operationCount() > 0`.  
-2. **Резервування пам'яті:** Викликати `MemoryBudgetManager.acquire(batch.byteSize())`.  
-3. **Захоплення блокування:** `stateLock.lock()`, перевірити `ensureOpen()`.  
-4. **Виділення номерів послідовності:** Виділити безперервний діапазон `[startSeq, startSeq + count - 1]`.  
-5. **Запис у WAL:** Записати атомарний фрейм `BATCH (0x03)` у `activeWalWriter`. Якщо стається збій диска, WAL виконує `truncate` до позиції перед цим батчем.  
-6. **Оновлення MemTable:** Застосувати всі операції батчу до `activeMemTable`.  
-7. **Звільнення блокування:** `stateLock.unlock()`.
+1. **Валідація:** перевірити `DefaultWriteBatch` і непорожній список операцій (порожній батч — швидке повернення без WAL).  
+2. **Контроль пам'яті та лімітів:** `memoryBudgetManager.checkBackpressure()` і `enforceStorageLimits()`.  
+3. **Захоплення блокування та ротація:** `stateLock.lock()`, `ensureOpen()`, `checkAndRotateMemTable()`.  
+4. **Атомарний запис у WAL:** сформувати єдиний кадр `BATCH (0x03)` із послідовністю `startSeq = highSequence + 1`; при збої диска WAL виконує `truncate` до позиції перед батчем.  
+5. **Оновлення MemTable та лімітів:** після успіху WAL збільшити `highSequence += count`, застосувати кожну операцію (`PUT`, `DELETE`, `RANGE_DELETE`) у `activeMemTable` і викликати `checkAndRotateMemTable()`.  
+6. **Звільнення блокування:** `stateLock.unlock()`.
 
-### 5.3 Алгоритм get(key) (Dev 1 + Dev 2)
+### 5.3 Алгоритм get(key) та snapshot.get(key) (Dev 1 + Dev 2)
 
 ```mermaid
 flowchart TD
-    Start(["get key"]) --> Lock["Захопити stateLock"]
-    Lock --> CheckActive{"1. Пошук в Active MemTable"}
-    CheckActive -->|Знайдено| CheckTomb1{"Tombstone?"}
-      
-    CheckActive -->|Не знайдено| CheckImm{"2. Пошук в Immutable MemTable"}
-    CheckImm -->|Знайдено| CheckTomb2{"Tombstone?"}
-      
-    CheckImm -->|Не знайдено| SearchDisk["3. DiskStorageReader.search"]
-    SearchDisk --> LoopTables["Ітерація по SSTables від новіших до старіших"]
-    LoopTables --> CheckBloom{"BloomFilter містить ключ? (Dev 2)"}
-    CheckBloom -->|Ні: пропуск файлу| NextTable["До наступної таблиці"]
+    Start(["get(key) / snapshot.get(key)"]) --> Validate["RecordLimits: валідація ключа"]
+    Validate --> Lock["Захопити stateLock"]
+    Lock --> CheckMem["Пошук bestMem у Active + Immutable MemTable (<= maxSeq, з урахуванням RangeTombstones)"]
+    CheckMem --> FastPath{"bestMem != null і seq > maxTableSequence?"}
+
+    FastPath -->|"Так: RAM новіший за всі SSTables"| UnlockFast["Відпустити stateLock без pin()"]
+    UnlockFast --> CheckTomb
+
+    FastPath -->|"Ні: можлива новіша версія на диску"| PinTables["pin(liveTables), потім відпустити stateLock"]
+    PinTables --> DiskSearch["DiskStorageReader.search(pinnedTables, key, maxSeq)"]
+    DiskSearch --> LoopTables["Таблиці: новіші -> старіші"]
+    LoopTables --> CheckFilter{"BloomFilter містить або є RangeTombstone?"}
+    CheckFilter -->|"Ні: пропуск таблиці"| NextTable["До наступної таблиці"]
     NextTable --> LoopTables
-    CheckBloom -->|Так / можливо| BinarySearch["Бінарний пошук у SparseIndex блоку"]
-    BinarySearch --> ReadBlock["Зчитування 4КБ Data Block"]
-    ReadBlock --> ScanBlock["Пошук ключа в блоці"]
-      
-    ScanBlock -->|Знайдено| CompareSeq{"Найновіший seq?"}
-    ScanBlock -->|Не знайдено| LoopTables
-      
-    CompareSeq --> CheckTomb3{"Tombstone?"}
-      
-    CheckTomb1 -->|Так| RetNull(["Повернути null"])
-    CheckTomb1 -->|Ні| RetVal(["Повернути copy value"])
-    CheckTomb2 -->|Так| RetNull
-    CheckTomb2 -->|Ні| RetVal
-    CheckTomb3 -->|Так| RetNull
-    CheckTomb3 -->|Ні| RetVal
-    LoopTables -->|Всі таблиці вичерпано| RetNull
+    CheckFilter -->|"Так"| ReadBlock["SparseIndex -> 4KB Data Block -> scan + RangeTombstone"]
+    ReadBlock --> LoopTables
+    LoopTables -->|"Усі таблиці перевірено"| MergeBest["Обрати запис із найбільшим sequence (RAM vs Disk)"]
+    MergeBest --> Unpin["finally: unpinTables() + cleanObsoleteTables()"]
+    Unpin --> CheckTomb{"Запис відсутній / DELETE / RangeTombstone?"}
+
+    CheckTomb -->|"Так"| RetNull(["Повернути null"])
+    CheckTomb -->|"Ні"| RetVal(["Повернути копію value"])
 ```
 
-*Примітка щодо узгодженості та оптимізації (Cluster B + Саботаж #16):* точковий пошук у `DefaultStorageEngine.get` і `DefaultSnapshot.get` використовує спільне правило `resolve(key, maxSequence)`. Під `stateLock` порівнюється знайдена в пам'яті версія з `maxTableSequence`: якщо вона новіша (`sequence > maxTableSequence`), результат повертається без `pin()` дискових таблиць; інакше всі живі таблиці закріплюються (`pin()`) ще **до** зняття `stateLock`, а далі передаються в `DiskStorageReader.search` (який перевіряє і Bloom Filter, і `RangeTombstone`).
+*Примітка щодо узгодженості та оптимізації (Cluster B + Саботаж #16):* точковий пошук у `DefaultStorageEngine.get` і `DefaultSnapshot.get` використовує спільне правило `resolveRecord(...)`. Під `stateLock` порівнюється знайдена в пам'яті версія з `maxTableSequence`: якщо вона новіша (`sequence > maxTableSequence`), результат повертається без `pin()` дискових таблиць; інакше всі живі таблиці закріплюються (`pin()`) ще **до** зняття `stateLock`, передаються в `DiskStorageReader.search` (який перевіряє і Bloom Filter, і `RangeTombstone`), а в `finally` виконується `unpinTables(...)` із викликом `cleanObsoleteTables()` при закритті застарілої таблиці останнім читачем.
 
 ### 5.4 Алгоритм scan(fromKey, toKey) (Dev 1 + Dev 2)
 
@@ -802,30 +788,31 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Engine as StorageEngine (Dev 1)
+    participant Engine as DefaultStorageEngine (Dev 1)
     participant Flusher as SSTableFlusher (Dev 2)
-    participant Disk as Диск (.sst.tmp → .sst)
+    participant Disk as Диск (.sst.tmp -> .sst)
     participant Manifest as ManifestStore (Dev 1)
 
-    Engine->>Engine: Отримати frozenCursor з ImmutableMemTable (синхронно при ротації)
-    Engine->>Flusher: build(newFileId, frozenCursor)
-      
+    Engine->>Engine: Отримати cursor з immutableMemTable (під stateLock)
+    Engine->>Flusher: build(sstFileId, cursor)
+
     loop Формування блоків по 4KB
-        Flusher->>Disk: writeBlock(DataBlock 4KB)
+        Flusher->>Disk: writeBlock(DataBlock 4KB + CRC32)
         Flusher->>Flusher: Додати запис у SparseIndex (offset, firstKey)
     end
-      
-    Flusher->>Disk: writeBloomFilter(BloomFilter)
-    Flusher->>Disk: writeIndex(SparseIndex)
-    Flusher->>Disk: writeFooter(Footer 40B)
+
+    Flusher->>Disk: writeBloomFilter(BloomFilter 156B+ / header)
+    Flusher->>Disk: writeIndex(SparseIndex + CRC32)
+    Flusher->>Disk: writeFooter(Footer 40B + CRC32)
     Flusher->>Disk: channel.force(true)
     Flusher->>Disk: atomicMove(.sst.tmp -> .sst)
-    Flusher->>Disk: syncDirectory()
-    Flusher-->>Engine: TableMeta(id, minSeq, maxSeq, records, size)
-      
-    Engine->>Manifest: commit(add: newTable, remove: sealedWAL)
-    Engine->>Engine: ImmutableMemTable = null
-    Engine->>Disk: deleteFile(sealedWAL)
+    Flusher->>Disk: syncDirectory() [при збої: видалити .sst]
+    Flusher-->>Engine: TableMeta(id, minSeq, maxSeq, records, size, level=0)
+
+    Engine->>Engine: DefaultTableHandle.open(sstPath, tableMeta)
+    Engine->>Manifest: commit(remove: flushedWALs, add: tableMeta 44B)
+    Engine->>Engine: liveTables.add, immutableMemTable = null, release budget
+    Engine->>Disk: walLog.deleteRetired(flushedWALs)
     Engine->>Engine: scheduleCompaction() [за потреби фонове злиття]
 ```
 
@@ -900,30 +887,31 @@ public interface FaultInjector {
 
 ```mermaid
 gantt
-    title Графік паралельної розробки (7 віх)
+    title Графік паралельної розробки (віхи M0–M10)
     dateFormat  YYYY-MM-DD
     axisFormat  Віха %j
 
     section Спільні контракти
     M0 - Інтерфейси, моделі, бінарні layout, mock fixtures :done, m0, 2026-10-01, 3d
 
-    section Dev 1 (RAM & Recovery)
-    M1 - MemTable та WalWriter з CRC32                     :active, m1_1, after m0, 5d
-    M2 - WalReader, ManifestStore та початковий Recovery   :m2_1, after m1_1, 5d
-    M3 - StorageEngine оркестрація та життєвий цикл        :m3_1, after m2_1, 5d
+    section Dev 1 (RAM, WAL, Snapshots & Recovery)
+    M1 - MemTable та WalWriter з CRC32                     :done, m1_1, after m0, 5d
+    M2 - WalReader, ManifestStore та початковий Recovery   :done, m2_1, after m1_1, 5d
+    M3 - StorageEngine оркестрація та життєвий цикл        :done, m3_1, after m2_1, 5d
 
-    section Dev 2 (Disk & Compaction)
-    M1 - StorageIO, Block 4KB кодеки та SSTableWriter      :active, m1_2, after m0, 5d
-    M2 - SparseIndex, Footer та SSTableReader              :m2_2, after m1_2, 5d
-    M3 - K-Way MergedIterator та чистий Compactor          :m3_2, after m2_2, 5d
+    section Dev 2 (Disk, SSTable & Compaction)
+    M1 - StorageIO, Block 4KB кодеки та SSTableWriter      :done, m1_2, after m0, 5d
+    M2 - SparseIndex, Footer та SSTableReader              :done, m2_2, after m1_2, 5d
+    M3 - K-Way MergedIterator та чистий Compactor          :done, m3_2, after m2_2, 5d
 
-    section Інтеграційні гейти
-    M4 - Спільна інтеграція Flush (MemTable → SSTable)    :m4, after m3_1, 4d
-    M5 - Інтеграція фонового Compactor та scan()           :m5, after m4, 4d
-    M6 - Закриття проміжного аудиту (баги 1-7, state machine WAL) :m6, after m5, 4d
-    M7 - CLI демонстрація JLsmCli, REPL, бенчмарк та інспектор    :m7, after m6, 3d
-    M8 - Scope Extension (Write Batches для Dev 1, Bloom Filters для Dev 2) :m8, after m7, 4d
-    M9 - Фінальне мутаційне тестування Pitest (>=80%) та захист   :m9, after m8, 3d
+    section Інтеграційні та фінальні гейти
+    M4 - Спільна інтеграція Flush (MemTable -> SSTable)    :done, m4, after m3_1, 4d
+    M5 - Інтеграція фонового Compactor та scan()           :done, m5, after m4, 4d
+    M6 - Закриття проміжного аудиту (баги 1-7, WAL FSM)    :done, m6, after m5, 4d
+    M7 - CLI демонстрація JLsmCli, REPL, бенчмарк, інспектор :done, m7, after m6, 3d
+    M8 - Scope Extensions (WriteBatch, BloomFilter, Snapshot, RangeDelete) :done, m8, after m7, 4d
+    M9 - LeveledCompactionPlanner, оракул та регресії #8-#22 :done, m9, after m8, 4d
+    M10 - Стабілізація, рефакторинг контрактів і PITest STRONGER :done, m10, after m9, 4d
 ```
 
 ### Етап 1: Віха M0 (Спільний старт — обов'язково для обох)
@@ -999,15 +987,15 @@ gantt
 
 1. Розширити `TreeMapOracle`, `D-01` та генератори `jqwik` операціями `deleteRange`, `write(batch)`, `snapshot()`, рестартами (`open`/`close` з перезаписом у 3 сесіях), граничними ключами/довжинами (до 4063B) і прогонами на обох стратегіях (`SIZE_TIERED`, `LEVELED`).
 2. Додати наскрізні регресійні тести для всіх багів #8–#22, непійманих саботажів (#08, #12, #16, #23, #24, #27, #30, #31, #34), побітове пошкодження файлів WAL/SST/MANIFEST, повний fault-sweep кроків flush (`failOnNthIoCall`), конкурентний тест `maxOpenScans`, контракт `TableHandle`, прибрати `@SuppressWarnings("all")` у `DataBlockEncoderTest` та перейменувати `grader*`-методи.
-3. Провести фінальний прогін **JaCoCo (≥ 90%)**, **PITest (`STRONGER`, ≥ 80%)** без штучних виключень та перевірку **core LOC (≥ 6 000)** разом із фінальною синхронізацією документації. **Фактично підтверджено:** 436 тестів (`0` помилок, `0` пропущено), JaCoCo не-CLI ядро **95.29% line** / **91.70% branch**, PITest `STRONGER` **93.09%** (`3 289 / 3 533` мутантів), core LOC **7 115** (сувора класифікація без `cli`/`api`/`internal.io`/допоміжних утиліт; **8 366** без `cli`).
+3. Провести фінальний прогін **JaCoCo (≥ 90%)**, **PITest (`STRONGER`, ≥ 80%)** без штучних виключень та перевірку **core LOC (≥ 6 000)** разом із фінальною синхронізацією документації. **Фактично підтверджено:** 449 тестів (`0` помилок, `0` пропущено), JaCoCo не-CLI ядро **95.33% line** (`4 448 / 4 666`) / **91.88% branch** (`2 026 / 2 205`), PITest `STRONGER` **92.55%** (**93%** за підсумком PITest, `3 266 / 3 529` мутантів, test strength **95%**), core LOC **7 383** (сувора класифікація пакетів `mem`/`wal`/`manifest`/`sst`/`merge`/`compaction`/`engine` у 49 файлах; **8 403** у 78 не-CLI файлах).
 
 ## 8. Definition of Done (Критерії готовності)
 
 Проєкт вважається завершеним і готовим до здачі, якщо:
 
 1. Бібліотека збирається командою `mvn clean package` без жодних сторонніх залежностей у runtime (чиста Java 21).  
-2. Усі модульні, property-based (jqwik), диференційні та fault-injection тести проходять успішно (**436 / 436** тестів, зелений білд).  
-3. Покриття рядків коду ядра тестами (JaCoCo) становить **≥ 90%** (фактично **95.29%** line, **91.70%** branch для не-CLI ядра).  
-4. Мутаційний бал ядра (Pitest Mutation Score, `STRONGER`) становить **≥ 80%** (фактично **93.09%**, `3 289 / 3 533`).  
+2. Усі модульні, property-based (jqwik), диференційні та fault-injection тести проходять успішно (**449 / 449** тестів, зелений білд).  
+3. Покриття рядків коду ядра тестами (JaCoCo) становить **≥ 90%** (фактично **95.33%** line, **91.88%** branch для не-CLI ядра).  
+4. Мутаційний бал ядра (Pitest Mutation Score, `STRONGER`) становить **≥ 80%** (фактично **92.55%** / **93%** за підсумком PITest, `3 266 / 3 529`, test strength **95%**).  
 5. Проведено успішну демонстрацію відновлення бази після аварійного відключення процесу (`kill -9`) посеред серії записів.
-6. Обсяг core-коду становить **≥ 6 000 LOC** (фактично **7 115** чистих рядків коду в 50 core-файлах за найсуворішою класифікацією / **8 366** у 77 не-CLI файлах).
+6. Обсяг core-коду становить **≥ 6 000 LOC** (фактично **7 383** чистих рядків коду в 49 core-файлах за суворою класифікацією / **8 403** у 78 не-CLI файлах).

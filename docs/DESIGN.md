@@ -212,7 +212,7 @@ public interface DiskStorageReader {
 }
 ```
 
-Спільні інваріанти між шарами також закріплюються на рівні типів: `MemTable` (абстрактні `get/scan(..., maxSequence)` та `rangeTombstones()`), `TableHandle` (абстрактний `rangeTombstones()`, єдиний capability-default `mightContain`), `CompactionPlan` (похідний метод `retainTombstones() == !includesBaseGeneration`), `TableMeta(..., int level)` та спільний валідатор `io.jlsm.internal.model.RecordLimits`.
+Спільні інваріанти між шарами також закріплюються на рівні типів: `MemTable` (абстрактні `get/scan(..., maxSequence)`, `rangeTombstones()`, `insert(..., maxOpenSnapshotSequence)`, `pruneHistory(...)`, `recomputeByteSize()`, `deleteRange(...)`), `TableHandle` (абстрактні `rangeTombstones()`, `indexBytes()`, єдиний capability-default `mightContain`), `CompactionPlan` (похідний метод `retainTombstones() == !includesBaseGeneration`), `TableMeta(..., int level)` та спільний валідатор `io.jlsm.internal.model.RecordLimits`.
 
 ### 5.4 Життєвий цикл та реалізація операцій
 
