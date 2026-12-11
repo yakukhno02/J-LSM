@@ -4,9 +4,19 @@ import io.jlsm.api.ClosableIterator;
 import io.jlsm.api.DatabaseOptions;
 import io.jlsm.api.DurabilityMode;
 import io.jlsm.api.Entry;
+import io.jlsm.api.ErrorCode;
 import io.jlsm.api.KVDatabase;
 import io.jlsm.api.Snapshot;
+import io.jlsm.api.StorageException;
 import io.jlsm.api.WriteBatch;
+import io.jlsm.internal.model.ByteKey;
+import io.jlsm.internal.model.InternalRecord;
+import io.jlsm.internal.model.RangeTombstone;
+import io.jlsm.internal.model.RecordCursor;
+import io.jlsm.mem.DefaultMemTable;
+import io.jlsm.sst.DiskStorageReader;
+import io.jlsm.sst.TableHandle;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +27,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -437,5 +450,122 @@ class DefaultSnapshotTest {
                 assertThatThrownBy(unclosedScan::next).isInstanceOf(NoSuchElementException.class);
             }
         }
+    }
+
+    @Test
+    @DisplayName("Snapshot.close() wraps StorageException from open iterators, adds suppressed failures, and still unpins all tables")
+    void testSnapshotClosePropagatesIteratorStorageExceptionAndStillUnpins(@TempDir Path tempDir) throws Exception {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, DatabaseOptions.defaults())) {
+            AtomicInteger unpinCalls = new AtomicInteger();
+            TableHandle failingUnpinHandle = unpinTrackingHandle(1L, unpinCalls, () -> new IllegalStateException("unpin-fail"));
+            DiskStorageReader failingReader = cursorCloseFailingReader(
+                    () -> new StorageException(ErrorCode.IO, "cursor-io-close-failure")
+            );
+
+            DefaultSnapshot snap = new DefaultSnapshot(
+                    engine, 1L, new DefaultMemTable(), null, List.of(failingUnpinHandle), failingReader);
+            snap.scan(null, null);
+            snap.scan(null, null);
+
+            assertThatThrownBy(snap::close)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Failed closing snapshot iterator")
+                    .hasCauseInstanceOf(StorageException.class)
+                    .satisfies(err -> {
+                        assertThat(err.getSuppressed()).hasSize(2);
+                        assertThat(err.getSuppressed()[0]).isInstanceOf(StorageException.class);
+                        assertThat(err.getSuppressed()[1]).isInstanceOf(IllegalStateException.class)
+                                .hasMessage("unpin-fail");
+                    });
+            assertThat(unpinCalls.get()).isEqualTo(1);
+            assertThat(snap.isClosed()).isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("Snapshot.close() propagates handle.unpin() RuntimeException and attaches subsequent unpin failures as suppressed")
+    void testSnapshotClosePropagatesMultipleUnpinFailures(@TempDir Path tempDir) throws Exception {
+        try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, DatabaseOptions.defaults())) {
+            AtomicInteger unpinCalls = new AtomicInteger();
+            TableHandle h1 = unpinTrackingHandle(1L, unpinCalls, () -> new IllegalStateException("unpin-first"));
+            TableHandle h2 = unpinTrackingHandle(2L, unpinCalls, () -> new IllegalArgumentException("unpin-second"));
+
+            DefaultSnapshot snap = new DefaultSnapshot(
+                    engine, 1L, new DefaultMemTable(), null, List.of(h1, h2),
+                    cursorCloseFailingReader(null));
+
+            assertThatThrownBy(snap::close)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("unpin-first")
+                    .satisfies(err -> {
+                        assertThat(err.getSuppressed()).hasSize(1);
+                        assertThat(err.getSuppressed()[0]).isInstanceOf(IllegalArgumentException.class)
+                                .hasMessage("unpin-second");
+                    });
+            assertThat(unpinCalls.get()).isEqualTo(2);
+            assertThat(snap.isClosed()).isTrue();
+        }
+    }
+
+    private static DiskStorageReader cursorCloseFailingReader(
+            Supplier<StorageException> storageErrorSupplier
+    ) {
+        return new DiskStorageReader() {
+            @Override
+            public Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<InternalRecord> search(List<TableHandle> pinnedTables, ByteKey key, long maxSequence) {
+                return Optional.empty();
+            }
+
+            @Override
+            public RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey) {
+                return scanDisk(pinnedTables, fromKey, toKey, Long.MAX_VALUE);
+            }
+
+            @Override
+            public RecordCursor scanDisk(List<TableHandle> pinnedTables, ByteKey fromKey, ByteKey toKey, long maxSequence) {
+                return new RecordCursor() {
+                    @Override public boolean advance() { return false; }
+                    @Override public InternalRecord current() { throw new NoSuchElementException(); }
+                    @Override
+                    public void close() throws StorageException {
+                        if (storageErrorSupplier != null) {
+                            throw storageErrorSupplier.get();
+                        }
+                    }
+                };
+            }
+        };
+    }
+
+    private static TableHandle unpinTrackingHandle(
+            long id,
+            AtomicInteger unpinCalls,
+            Supplier<RuntimeException> unpinError
+    ) {
+        TableHandle base = TestSupport.stubTable(id, 1L, 1L, 0L, 0L);
+        return new TableHandle() {
+            @Override public long id() { return base.id(); }
+            @Override public long minSequence() { return base.minSequence(); }
+            @Override public long maxSequence() { return base.maxSequence(); }
+            @Override public long recordCount() { return base.recordCount(); }
+            @Override public long fileSize() { return base.fileSize(); }
+            @Override public long indexBytes() { return base.indexBytes(); }
+            @Override public void pin() {}
+            @Override
+            public void unpin() {
+                unpinCalls.incrementAndGet();
+                throw unpinError.get();
+            }
+            @Override public boolean isClosed() { return false; }
+            @Override public Optional<InternalRecord> get(ByteKey key) throws StorageException { return base.get(key); }
+            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException { return base.scan(fromKey, toKey); }
+            @Override public List<RangeTombstone> rangeTombstones() throws StorageException { return base.rangeTombstones(); }
+            @Override public void close() {}
+        };
     }
 }
