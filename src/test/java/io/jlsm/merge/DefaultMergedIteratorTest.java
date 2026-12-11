@@ -6,6 +6,7 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -40,7 +41,7 @@ class DefaultMergedIteratorTest {
         assertThatThrownBy(() -> new DefaultMergedIterator(null, false)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new DefaultMergedIterator(List.of(), false, null)).isInstanceOf(NullPointerException.class);
 
-        RecordCursor valid = new ListRecordCursor(List.of(put("k", "v1", 5L)));
+        RecordCursor valid = TestSupport.listCursor(List.of(put("k", "v1", 5L)));
         java.util.List<RecordCursor> withNull = new java.util.ArrayList<>();
         withNull.add(valid);
         withNull.add(null);
@@ -74,8 +75,8 @@ class DefaultMergedIteratorTest {
                 .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
 
         // Equal key & equal sequence tie-breaker chooses lower cursor index even when c1 is already in the heap
-        RecordCursor c0 = new ListRecordCursor(List.of(put("a", "lead", 10L), put("tie", "first", 10L)));
-        RecordCursor c1 = new ListRecordCursor(List.of(put("tie", "second", 10L)));
+        RecordCursor c0 = TestSupport.listCursor(List.of(put("a", "lead", 10L), put("tie", "first", 10L)));
+        RecordCursor c1 = TestSupport.listCursor(List.of(put("tie", "second", 10L)));
         try (DefaultMergedIterator tieIter = new DefaultMergedIterator(List.of(c0, c1), false)) {
             assertThat(tieIter.advance()).isTrue();
             assertThat(tieIter.current().key()).isEqualTo(key("a"));
@@ -83,8 +84,8 @@ class DefaultMergedIteratorTest {
             assertThat(new String(tieIter.current().value(), StandardCharsets.UTF_8)).isEqualTo("first");
             assertThat(tieIter.advance()).isFalse();
         }
-        RecordCursor c1b = new ListRecordCursor(List.of(put("a", "lead", 10L), put("tie", "second", 10L)));
-        RecordCursor c0b = new ListRecordCursor(List.of(put("tie", "first", 10L)));
+        RecordCursor c1b = TestSupport.listCursor(List.of(put("a", "lead", 10L), put("tie", "second", 10L)));
+        RecordCursor c0b = TestSupport.listCursor(List.of(put("tie", "first", 10L)));
         try (DefaultMergedIterator tieIterRev = new DefaultMergedIterator(List.of(c1b, c0b), false)) {
             assertThat(tieIterRev.advance()).isTrue();
             assertThat(tieIterRev.current().key()).isEqualTo(key("a"));
@@ -124,8 +125,8 @@ class DefaultMergedIteratorTest {
                 put("banana", "val2", 15L)
         );
 
-        RecordCursor c1 = new ListRecordCursor(s1);
-        RecordCursor c2 = new ListRecordCursor(s2);
+        RecordCursor c1 = TestSupport.listCursor(s1);
+        RecordCursor c2 = TestSupport.listCursor(s2);
 
         try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(c1, c2), false)) {
             List<InternalRecord> merged = new ArrayList<>();
@@ -163,8 +164,8 @@ class DefaultMergedIteratorTest {
                 del("alpha", 20L)
         );
 
-        RecordCursor c1 = new ListRecordCursor(s1);
-        RecordCursor c2 = new ListRecordCursor(s2);
+        RecordCursor c1 = TestSupport.listCursor(s1);
+        RecordCursor c2 = TestSupport.listCursor(s2);
 
         try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(c1, c2), false)) {
             List<InternalRecord> records = new ArrayList<>();
@@ -183,8 +184,8 @@ class DefaultMergedIteratorTest {
         List<InternalRecord> s1 = List.of(put("alpha", "v1", 10L));
         List<InternalRecord> s2 = List.of(del("alpha", 20L));
 
-        RecordCursor c1 = new ListRecordCursor(s1);
-        RecordCursor c2 = new ListRecordCursor(s2);
+        RecordCursor c1 = TestSupport.listCursor(s1);
+        RecordCursor c2 = TestSupport.listCursor(s2);
 
         try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(c1, c2), true)) {
             List<InternalRecord> records = new ArrayList<>();
@@ -210,7 +211,7 @@ class DefaultMergedIteratorTest {
     @Test
     @DisplayName("Throws on operations after close")
     void testCloseBehavior() throws Exception {
-        RecordCursor c = new ListRecordCursor(List.of(put("k", "v", 1L)));
+        RecordCursor c = TestSupport.listCursor(List.of(put("k", "v", 1L)));
         DefaultMergedIterator iter = new DefaultMergedIterator(List.of(c), false);
         iter.close();
 
@@ -221,7 +222,7 @@ class DefaultMergedIteratorTest {
     @Test
     @DisplayName("Range tombstone shadows older point records in DefaultMergedIterator")
     void testRangeTombstoneShadowsInMergedIterator() throws Exception {
-        RecordCursor c1 = new ListRecordCursor(List.of(
+        RecordCursor c1 = TestSupport.listCursor(List.of(
                 put("b", "val-b", 5L),
                 put("m", "val-m", 5L),
                 put("z", "val-z", 5L)
@@ -244,7 +245,7 @@ class DefaultMergedIteratorTest {
     @Test
     @DisplayName("Range tombstone does not shadow records with higher sequence")
     void testRangeTombstoneDoesNotShadowNewerRecord() throws Exception {
-        RecordCursor c1 = new ListRecordCursor(List.of(
+        RecordCursor c1 = TestSupport.listCursor(List.of(
                 put("m", "val-m-new", 15L)
         ));
 
@@ -267,7 +268,7 @@ class DefaultMergedIteratorTest {
         InternalRecord.RangeDelete rd = new InternalRecord.RangeDelete(key("c"), key("p"), 10L);
         InternalRecord p1 = put("m", "val-m", 5L);
 
-        RecordCursor c1 = new ListRecordCursor(List.of(rd, p1));
+        RecordCursor c1 = TestSupport.listCursor(List.of(rd, p1));
 
         try (DefaultMergedIterator iter = new DefaultMergedIterator(List.of(c1), false)) {
             List<InternalRecord> records = new ArrayList<>();
@@ -283,8 +284,8 @@ class DefaultMergedIteratorTest {
     @DisplayName("Preserves older RangeDelete sharing fromKey with newer Put/RangeDelete during deduplication")
     void testDeduplicationPreservesSameFromKeyRangeDelete() throws Exception {
         // 1. Put("a"@10) + older RangeDelete("a".."z"@5) + Put("b"@2): RangeDelete must still shadow "b" when retainTombstones=false
-        RecordCursor newer = new ListRecordCursor(List.of(put("a", "va", 10L)));
-        RecordCursor older = new ListRecordCursor(List.of(
+        RecordCursor newer = TestSupport.listCursor(List.of(put("a", "va", 10L)));
+        RecordCursor older = TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
                 put("b", "vb", 2L)
         ));
@@ -297,8 +298,8 @@ class DefaultMergedIteratorTest {
         }
 
         // 2. When retainTombstones=true, Put("a"@10) AND non-subsumed RangeDelete("a".."z"@5) must BOTH emit
-        RecordCursor newerMinor = new ListRecordCursor(List.of(put("a", "va", 10L)));
-        RecordCursor olderMinor = new ListRecordCursor(List.of(
+        RecordCursor newerMinor = TestSupport.listCursor(List.of(put("a", "va", 10L)));
+        RecordCursor olderMinor = TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("a"), key("z"), 5L),
                 put("b", "vb", 2L)
         ));
@@ -314,8 +315,8 @@ class DefaultMergedIteratorTest {
         }
 
         // 2b. When shadowed winner is skipped while a duplicate RangeDelete was deferred, deferred RangeDelete still emits immediately
-        RecordCursor shadowedPut = new ListRecordCursor(List.of(put("a", "va", 10L)));
-        RecordCursor dupRd = new ListRecordCursor(List.of(new InternalRecord.RangeDelete(key("a"), key("b"), 25L)));
+        RecordCursor shadowedPut = TestSupport.listCursor(List.of(put("a", "va", 10L)));
+        RecordCursor dupRd = TestSupport.listCursor(List.of(new InternalRecord.RangeDelete(key("a"), key("b"), 25L)));
         try (DefaultMergedIterator iter = new DefaultMergedIterator(
                 List.of(shadowedPut, dupRd), true, List.of(new RangeTombstone(key("a"), key("z"), 20L)))) {
             List<InternalRecord> out = new ArrayList<>();
@@ -326,17 +327,17 @@ class DefaultMergedIteratorTest {
         }
 
         // 3. Exact same fromKey subsumption ["a".."z")@20 subsumes ["a".."y")@10, while partial overlap is retained
-        RecordCursor top = new ListRecordCursor(List.of(
+        RecordCursor top = TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("0"), key("d"), 20L),
                 put("a", "va", 15L),
                 new InternalRecord.RangeDelete(key("a"), key("z"), 18L)
         ));
-        RecordCursor wider = new ListRecordCursor(List.of(
+        RecordCursor wider = TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("a"), key("y"), 10L), // exact fromKey match subsumed by ["a".."z"@18)
                 new InternalRecord.RangeDelete(key("a"), key("c"), 3L),  // subsumed by ["0".."d"@20)
                 new InternalRecord.RangeDelete(key("m"), key("z"), 25L)
         ));
-        RecordCursor narrower = new ListRecordCursor(List.of(
+        RecordCursor narrower = TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("0"), key("e"), 5L),   // NOT subsumed (ends after "d")
                 new InternalRecord.RangeDelete(key("a"), key("d"), 10L),  // subsumed by ["0".."d"@20)
                 new InternalRecord.RangeDelete(key("a"), key("z"), 10L)   // NOT subsumed by ["b".."z"@30) if checked, wait: ["a".."z"@18) subsumes this
@@ -358,7 +359,7 @@ class DefaultMergedIteratorTest {
     @Test
     @DisplayName("Unsorted initial range tombstones are sorted and respect exact [fromKey, toKey) sweep-line bounds")
     void testUnsortedRangeTombstonesAndExactWindowBoundaries() throws Exception {
-        RecordCursor recs = new ListRecordCursor(List.of(
+        RecordCursor recs = TestSupport.listCursor(List.of(
                 put("b", "vb", 5L),
                 put("d", "vd", 5L),
                 put("m", "vm", 5L),
@@ -401,7 +402,7 @@ class DefaultMergedIteratorTest {
         );
 
         try (DefaultMergedIterator iter = new DefaultMergedIterator(
-                List.of(new ListRecordCursor(recs), new ListRecordCursor(dyn)), false, initial)) {
+                List.of(TestSupport.listCursor(recs), TestSupport.listCursor(dyn)), false, initial)) {
             List<String> surviving = new ArrayList<>();
             while (iter.advance()) {
                 surviving.add(new String(iter.current().key().bytes(), StandardCharsets.UTF_8));
@@ -410,30 +411,6 @@ class DefaultMergedIteratorTest {
             assertThat(surviving).hasSize(170);
             assertThat(surviving).doesNotContain("k-0010", "k-0019", "k-0050", "k-0059", "k-0100", "k-0109");
             assertThat(surviving).contains("k-0009", "k-0020", "k-0049", "k-0060", "k-0099", "k-0110");
-        }
-    }
-
-    private static final class ListRecordCursor implements RecordCursor {
-        private final List<InternalRecord> records;
-        private int index = -1;
-
-        ListRecordCursor(List<InternalRecord> records) {
-            this.records = records;
-        }
-
-        @Override
-        public boolean advance() {
-            index++;
-            return index < records.size();
-        }
-
-        @Override
-        public InternalRecord current() {
-            return records.get(index);
-        }
-
-        @Override
-        public void close() {
         }
     }
 }

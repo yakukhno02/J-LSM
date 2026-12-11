@@ -9,6 +9,7 @@ import io.jlsm.internal.model.RangeTombstone;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.manifest.TableMeta;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -17,7 +18,6 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -96,11 +96,11 @@ class DefaultDiskStorageReaderTest {
         StandardStorageIO io = new StandardStorageIO();
         DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, io);
 
-        TableMeta mOld = flusher.build(901L, new ListCursor(List.of(
+        TableMeta mOld = flusher.build(901L, TestSupport.listCursor(List.of(
                 put("k1", "old-v", 10L),
                 put("k2", "old-k2", 12L)
         )));
-        TableMeta mNew = flusher.build(902L, new ListCursor(List.of(
+        TableMeta mNew = flusher.build(902L, TestSupport.listCursor(List.of(
                 InternalRecord.rangeDelete(key("k0"), key("k3"), 15L),
                 put("k1", "new-v", 20L)
         )));
@@ -243,19 +243,19 @@ class DefaultDiskStorageReaderTest {
     @DisplayName("Point search picks record with highest sequence across multiple SSTables")
     void testPointSearchHighestSequenceWins() throws Exception {
         // Table 1 (older): "key1"@10 (PUT, "old"), "key2"@10 (PUT, "val2")
-        TableMeta meta1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta meta1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("key1", "old", 10L),
                 put("key2", "val2", 10L)
         )));
 
         // Table 2 (newer): "key1"@25 (PUT, "updated"), "key3"@25 (PUT, "val3")
-        TableMeta meta2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta meta2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 put("key1", "updated", 25L),
                 put("key3", "val3", 25L)
         )));
 
         // Table 3 (newest): "key2"@40 (DELETE)
-        TableMeta meta3 = flusher.build(3L, new ListCursor(List.of(
+        TableMeta meta3 = flusher.build(3L, TestSupport.listCursor(List.of(
                 del("key2", 40L)
         )));
 
@@ -290,8 +290,8 @@ class DefaultDiskStorageReaderTest {
     @Test
     @DisplayName("Point search sequence resolution works regardless of table list ordering")
     void testPointSearchOrderIndependent() throws Exception {
-        TableMeta meta1 = flusher.build(1L, new ListCursor(List.of(put("k", "v1", 10L))));
-        TableMeta meta2 = flusher.build(2L, new ListCursor(List.of(put("k", "v2", 20L))));
+        TableMeta meta1 = flusher.build(1L, TestSupport.listCursor(List.of(put("k", "v1", 10L))));
+        TableMeta meta2 = flusher.build(2L, TestSupport.listCursor(List.of(put("k", "v2", 20L))));
 
         try (DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), meta1);
              DefaultTableHandle h2 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), meta2)) {
@@ -312,20 +312,20 @@ class DefaultDiskStorageReaderTest {
     @DisplayName("scanDisk merges multiple SSTables, deduplicates versions, and filters tombstones")
     void testScanDiskKWayMergeAndTombstoneFiltering() throws Exception {
         // Table 1: "a"@10, "c"@10, "d"@10 (PUT)
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("a", "a1", 10L),
                 put("c", "c1", 10L),
                 put("d", "d1", 10L)
         )));
 
         // Table 2: "b"@20, "c"@20 (PUT, newer version of c)
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 put("b", "b2", 20L),
                 put("c", "c2", 20L)
         )));
 
         // Table 3: "a"@30 (DELETE tombstone)
-        TableMeta m3 = flusher.build(3L, new ListCursor(List.of(
+        TableMeta m3 = flusher.build(3L, TestSupport.listCursor(List.of(
                 del("a", 30L)
         )));
 
@@ -379,17 +379,17 @@ class DefaultDiskStorageReaderTest {
     @DisplayName("Snapshot maxSequence filtering in search and scanDisk respects exact sequence boundaries")
     void testMaxSequenceFilteringInSearchAndScanDisk() throws Exception {
         // Table 1 (seqs 10..20): a@10="a1", b@20="b1"
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("a", "a1", 10L),
                 put("b", "b1", 20L)
         )));
         // Table 2 (seqs 30..40): a@30="a2", c@40="c1"
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 put("a", "a2", 30L),
                 put("c", "c1", 40L)
         )));
         // Table 3 (seqs 50..60): b@50=DELETE, d@60="d1"
-        TableMeta m3 = flusher.build(3L, new ListCursor(List.of(
+        TableMeta m3 = flusher.build(3L, TestSupport.listCursor(List.of(
                 del("b", 50L),
                 put("d", "d1", 60L)
         )));
@@ -449,7 +449,7 @@ class DefaultDiskStorageReaderTest {
         for (int i = 0; i < 120; i++) {
             entries.add(put(String.format("cold-key-%04d", i), "payload-" + "x".repeat(80), i + 1L));
         }
-        TableMeta meta = faultFlusher.build(77L, new ListCursor(entries));
+        TableMeta meta = faultFlusher.build(77L, TestSupport.listCursor(entries));
 
         try (DefaultTableHandle cold = DefaultTableHandle.open(faultIo, faultFlusher.sstPath(77L), meta)) {
             assertThat(cold.sparseIndex().blocks()).hasSizeGreaterThan(1);
@@ -489,43 +489,16 @@ class DefaultDiskStorageReaderTest {
         @Override public long maxSequence() { return maxSeq; }
         @Override public long recordCount() { return 1; }
         @Override public long fileSize() { return 4096; }
+        @Override public long indexBytes() { return 0L; }
         @Override public void pin() {}
         @Override public void unpin() {}
         @Override public boolean isClosed() { return false; }
         @Override public boolean mightContain(ByteKey key) { return mightContain; }
         @Override public Optional<InternalRecord> get(ByteKey key) { return getResult; }
         @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) throws StorageException {
-            return new ListCursor(List.of());
+            return TestSupport.listCursor(List.of());
         }
         @Override public List<RangeTombstone> rangeTombstones() { return rts; }
         @Override public void close() {}
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
     }
 }

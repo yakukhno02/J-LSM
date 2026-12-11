@@ -15,6 +15,7 @@ public interface TableHandle extends AutoCloseable {
     long maxSequence();
     long recordCount();
     long fileSize();
+    long indexBytes();
 
     void pin();
     void unpin();

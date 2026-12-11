@@ -16,24 +16,18 @@ public interface MemTable {
      * Pass {@link Long#MIN_VALUE} when no snapshots are open, or {@link Long#MAX_VALUE}
      * to retain all overwritten history.
      */
-    default long insert(ByteKey key, InternalRecord record, long maxOpenSnapshotSequence) {
-        return insert(key, record);
-    }
+    long insert(ByteKey key, InternalRecord record, long maxOpenSnapshotSequence);
 
     /**
      * Prunes historical versions not needed by any currently open snapshot sequence
      * (sorted ascending) and returns the number of reclaimed bytes.
      */
-    default long pruneHistory(long[] sortedOpenSnapshotSeqs) {
-        return 0L;
-    }
+    long pruneHistory(long[] sortedOpenSnapshotSeqs);
 
     /**
      * Recomputes tracked byte size from the underlying structures for invariant verification.
      */
-    default long recomputeByteSize() {
-        return byteSize();
-    }
+    long recomputeByteSize();
 
     Optional<InternalRecord> get(ByteKey key);
 
@@ -43,9 +37,7 @@ public interface MemTable {
 
     RecordCursor scan(ByteKey fromKey, ByteKey toKey, long maxSequence);
 
-    default long deleteRange(ByteKey fromKey, ByteKey toKey, long sequence) {
-        return insert(fromKey, InternalRecord.rangeDelete(fromKey, toKey, sequence));
-    }
+    long deleteRange(ByteKey fromKey, ByteKey toKey, long sequence);
 
     List<InternalRecord.RangeDelete> rangeTombstones();
 

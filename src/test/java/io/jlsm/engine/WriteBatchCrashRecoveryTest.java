@@ -117,15 +117,8 @@ class WriteBatchCrashRecoveryTest {
         public static void main(String[] args) {
             try {
                 Path dbPath = Path.of(args[0]);
-                DatabaseOptions options = new DatabaseOptions(
-                        DurabilityMode.SYNC,
-                        64L * 1024,
-                        4,
-                        4,
-                        8L * 1024 * 1024,
-                        32L * 1024 * 1024,
-                        16
-                );
+                DatabaseOptions options = DatabaseOptions.defaults()
+                        .withMemtableBytes(64L * 1024);
 
                 try (KVDatabase db = KVDatabase.open(dbPath, options)) {
                     for (int b = 0; b < 10_000; b++) {

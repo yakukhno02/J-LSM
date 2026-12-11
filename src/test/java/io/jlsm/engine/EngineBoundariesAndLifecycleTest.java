@@ -18,6 +18,7 @@ import io.jlsm.manifest.TableMeta;
 import io.jlsm.manifest.WalMeta;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.TableHandle;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -110,7 +111,7 @@ class EngineBoundariesAndLifecycleTest {
 
             @Override
             public java.util.Optional<TableMeta> build(long outputFileId, List<TableHandle> inputs, boolean retainTombstones) throws StorageException {
-                return java.util.Optional.of(flusher.build(outputFileId, new SingleRecordCursor(InternalRecord.put(ByteKey.copyOf(bytes("a")), bytes("1"), 1L))));
+                return java.util.Optional.of(flusher.build(outputFileId, TestSupport.listCursor(List.of(InternalRecord.put(ByteKey.copyOf(bytes("a")), bytes("1"), 1L)))));
             }
 
             @Override
@@ -122,8 +123,8 @@ class EngineBoundariesAndLifecycleTest {
             ) throws StorageException {
                 long id1 = nextOutputFileId.getAsLong();
                 long id2 = nextOutputFileId.getAsLong();
-                TableMeta m1 = flusher.build(id1, new SingleRecordCursor(InternalRecord.put(ByteKey.copyOf(bytes("a")), bytes("1"), 1L)));
-                TableMeta m2 = flusher.build(id2, new SingleRecordCursor(InternalRecord.put(ByteKey.copyOf(bytes("b")), bytes("2"), 2L)));
+                TableMeta m1 = flusher.build(id1, TestSupport.listCursor(List.of(InternalRecord.put(ByteKey.copyOf(bytes("a")), bytes("1"), 1L))));
+                TableMeta m2 = flusher.build(id2, TestSupport.listCursor(List.of(InternalRecord.put(ByteKey.copyOf(bytes("b")), bytes("2"), 2L))));
                 failOpenTableId.set(id2);
                 return List.of(m1, m2);
             }
@@ -236,33 +237,6 @@ class EngineBoundariesAndLifecycleTest {
             tblDb.awaitBackgroundTasks();
             assertThat(tblDb.metrics().compactionCount()).isGreaterThanOrEqualTo(1L);
         }
-    }
-
-    private static final class SingleRecordCursor implements RecordCursor {
-        private final InternalRecord rec;
-        private int state = 0;
-
-        SingleRecordCursor(InternalRecord rec) {
-            this.rec = rec;
-        }
-
-        @Override
-        public boolean advance() {
-            if (state == 0) {
-                state = 1;
-                return true;
-            }
-            state = 2;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            return rec;
-        }
-
-        @Override
-        public void close() {}
     }
 
     @Test

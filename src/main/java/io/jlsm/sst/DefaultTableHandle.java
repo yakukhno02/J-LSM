@@ -230,6 +230,11 @@ public final class DefaultTableHandle implements TableHandle {
         return fileSize;
     }
 
+    @Override
+    public long indexBytes() {
+        return footer.indexLength() + (bloomFilter != null ? bloomFilter.serializedSizeBytes() : 0L);
+    }
+
     public SSTableHeader header() {
         return header;
     }

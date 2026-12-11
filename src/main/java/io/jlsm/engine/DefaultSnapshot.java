@@ -177,15 +177,44 @@ public final class DefaultSnapshot implements Snapshot {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
-            for (ManagedIterator it : List.copyOf(openIterators)) {
-                try {
-                    it.close();
-                } catch (Exception ignored) {}
+            RuntimeException firstFailure = null;
+            try {
+                for (ManagedIterator it : List.copyOf(openIterators)) {
+                    try {
+                        it.close();
+                    } catch (RuntimeException e) {
+                        if (firstFailure == null) {
+                            firstFailure = e;
+                        } else {
+                            firstFailure.addSuppressed(e);
+                        }
+                    } catch (StorageException e) {
+                        IllegalStateException wrapped = new IllegalStateException(
+                                "Failed closing snapshot iterator", e);
+                        if (firstFailure == null) {
+                            firstFailure = wrapped;
+                        } else {
+                            firstFailure.addSuppressed(e);
+                        }
+                    }
+                }
+            } finally {
+                for (TableHandle handle : pinnedTables) {
+                    try {
+                        handle.unpin();
+                    } catch (RuntimeException e) {
+                        if (firstFailure == null) {
+                            firstFailure = e;
+                        } else {
+                            firstFailure.addSuppressed(e);
+                        }
+                    }
+                }
+                engine.onSnapshotClosed(this);
             }
-            for (TableHandle handle : pinnedTables) {
-                handle.unpin();
+            if (firstFailure != null) {
+                throw firstFailure;
             }
-            engine.onSnapshotClosed(this);
         }
     }
 

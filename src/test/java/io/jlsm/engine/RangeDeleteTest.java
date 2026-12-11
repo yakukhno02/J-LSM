@@ -94,15 +94,7 @@ class RangeDeleteTest {
     @DisplayName("Active MemTable range tombstone masks keys residing in on-disk SSTables")
     void testRangeDeleteMaskingDiskSSTables(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                512L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(512L);
 
         try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 20; i++) {
@@ -135,15 +127,7 @@ class RangeDeleteTest {
     @DisplayName("Range deletes flushed into SSTables mask keys in older SSTables")
     void testFlushedRangeTombstoneAcrossSSTables(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                512L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(512L);
 
         try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             for (int i = 0; i < 20; i++) {

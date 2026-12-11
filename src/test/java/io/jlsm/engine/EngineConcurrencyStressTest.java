@@ -39,15 +39,13 @@ class EngineConcurrencyStressTest {
     @Test
     @DisplayName("Stress: concurrent writers with disjoint-prefix model, readers, scanner, and compaction without lost updates")
     void testConcurrentReadWriteCompactionStress(@TempDir Path tempDir) throws Exception {
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.BUFFERED,
-                4096L, // small memtable to trigger frequent flushes
-                2,     // compaction trigger of 2 tables
-                100,
-                32L * 1024 * 1024,
-                8L * 1024 * 1024,
-                16
-        );
+        DatabaseOptions options = DatabaseOptions.defaults()
+                .withDurabilityMode(DurabilityMode.BUFFERED)
+                .withMemtableBytes(4096L)
+                .withCompactionTrigger(2)
+                .withMaxOpenScans(100)
+                .withMaxSnapshotBytes(32L * 1024 * 1024)
+                .withMaxIndexBytes(8L * 1024 * 1024);
 
         try (DefaultStorageEngine engine = EngineTestSupport.openEngine(tempDir, options)) {
             int numWriters = 3;

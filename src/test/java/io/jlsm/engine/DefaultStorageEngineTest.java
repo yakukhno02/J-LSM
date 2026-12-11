@@ -15,6 +15,9 @@ import io.jlsm.wal.DefaultWalWriter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -22,6 +25,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -130,15 +134,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Enforces concurrent open scans limit")
     void testScanLimitExceeded(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                defaults.memtableBytes(),
-                defaults.compactionTrigger(),
-                2,
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMaxOpenScans(2);
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             db.put(bytes("k"), bytes("v"));
@@ -252,15 +248,7 @@ class DefaultStorageEngineTest {
     void testAutomaticFlushOnThreshold(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
         // 512 bytes threshold to trigger flush quickly
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                512L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(512L);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -296,15 +284,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Scan merges flushed SSTable data with active MemTable updates")
     void testScanAcrossFlushedSSTableAndMemTable(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                512L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(512L);
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             // First batch triggers flush into SSTable
@@ -340,15 +320,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Automatic compaction triggers when live tables reach compactionTrigger")
     void testAutomaticCompactionOnTrigger(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                1024L,
-                4,
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(1024L).withCompactionTrigger(4);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -400,15 +372,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Compaction purges tombstones when consolidating all live tables")
     void testCompactionPurgesTombstones(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                256L,
-                2,
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L).withCompactionTrigger(2);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -452,15 +416,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Active scan prevents deletion of obsolete SSTables until closed")
     void testActiveScanPinsSSTablesDuringCompaction(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                256L,
-                10,
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L).withCompactionTrigger(10);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -506,15 +462,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Compaction when all keys are deleted results in 0 tables")
     void testCompactionWhenAllRecordsArePurgedResultsInZeroTables(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                256L,
-                2,
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L).withCompactionTrigger(2);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -544,15 +492,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Repeated overwrites of the same key do not exhaust memory budget")
     void testRepeatedOverwritesDoNotStallBudget(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.BUFFERED,
-                4096L, // 4KB budget
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withDurabilityMode(DurabilityMode.BUFFERED).withMemtableBytes(4096L);
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             byte[] key = bytes("fixed_key");
@@ -569,15 +509,7 @@ class DefaultStorageEngineTest {
     @DisplayName("WAL files replayed during recovery are deleted when memtable is flushed")
     void testRecoveryWalDeletedAfterSubsequentFlush(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                DurabilityMode.SYNC,
-                1024L * 1024L,
-                defaults.compactionTrigger(),
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withDurabilityMode(DurabilityMode.SYNC).withMemtableBytes(1024L * 1024L);
 
         try (KVDatabase db = KVDatabase.open(tempDir, options)) {
             db.put(bytes("k1"), bytes("v1"));
@@ -605,15 +537,7 @@ class DefaultStorageEngineTest {
     @DisplayName("Manifest compaction executes periodically without corrupting metadata")
     void testPeriodicManifestCompaction(@TempDir Path tempDir) throws Exception {
         DatabaseOptions defaults = DatabaseOptions.defaults();
-        DatabaseOptions options = new DatabaseOptions(
-                defaults.durabilityMode(),
-                256L,
-                2,
-                defaults.maxOpenScans(),
-                defaults.maxSnapshotBytes(),
-                defaults.maxIndexBytes(),
-                defaults.maxLiveTables()
-        );
+        DatabaseOptions options = defaults.withMemtableBytes(256L).withCompactionTrigger(2);
 
         try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, options)) {
             DefaultStorageEngine engine = db;
@@ -968,44 +892,53 @@ class DefaultStorageEngineTest {
     }
 
     @Test
-    @DisplayName("Covers immutableMemTable get(), closed scan iterator, WriteBatch/deleteRange validations, and background error poisoning")
-    void testEngineEdgeBranchesAndBackgroundPoisoning(@TempDir Path tempDir) throws Exception {
-        Path dir1 = tempDir.resolve("edge-1");
-        Files.createDirectories(dir1);
+    @DisplayName("Reads keys from rotated immutableMemTable and closes scan iterator idempotently")
+    void testImmutableMemTableGetAndClosedScanIterator(@TempDir Path tempDir) throws Exception {
         DatabaseOptions opts = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
 
-        try (DefaultStorageEngine db = EngineTestSupport.openEngine(dir1, opts)) {
-            DefaultStorageEngine engine = db;
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, opts)) {
             db.put(bytes("imm_key"), bytes("imm_val"));
-            engine.rotateMemTable();
-            // Hits immutableMemTable.get() before flush
+            db.rotateMemTable();
             assertThat(asString(db.get(bytes("imm_key")))).isEqualTo("imm_val");
 
-            // Closed ScanIterator behavior
             ClosableIterator<Entry> scanIt = db.scan(null, null);
             scanIt.close();
             scanIt.close();
             assertThat(scanIt.hasNext()).isFalse();
             assertThatThrownBy(scanIt::next).isInstanceOf(NoSuchElementException.class);
-
-            // deleteRange validation errors
-            assertThatThrownBy(() -> db.deleteRange(null, bytes("b"))).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> db.deleteRange(bytes("a"), null)).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> db.deleteRange(new byte[0], bytes("b"))).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> db.deleteRange(bytes("a"), new byte[0])).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> db.deleteRange(bytes("z"), bytes("a"))).isInstanceOf(IllegalArgumentException.class);
         }
+    }
 
-        // Background compaction failure poisons the engine and surfaces in ensureOpen() and close()
-        Path dir2 = tempDir.resolve("edge-bg-poison");
-        Files.createDirectories(dir2);
+    static Stream<Arguments> invalidDeleteRanges() {
+        return Stream.of(
+                Arguments.of(null, bytes("b")),
+                Arguments.of(bytes("a"), null),
+                Arguments.of(new byte[0], bytes("b")),
+                Arguments.of(bytes("a"), new byte[0]),
+                Arguments.of(bytes("z"), bytes("a"))
+        );
+    }
+
+    @ParameterizedTest(name = "deleteRange rejects invalid bounds [{index}]")
+    @MethodSource("invalidDeleteRanges")
+    @DisplayName("deleteRange rejects null, empty, and inverted key ranges")
+    void testDeleteRangeRejectsInvalidBounds(byte[] from, byte[] to, @TempDir Path tempDir) throws Exception {
+        DatabaseOptions opts = DatabaseOptions.defaults().withDurabilityMode(DurabilityMode.BUFFERED);
+        try (DefaultStorageEngine db = EngineTestSupport.openEngine(tempDir, opts)) {
+            assertThatThrownBy(() -> db.deleteRange(from, to)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    @DisplayName("Background compaction failure poisons engine and surfaces in all public operations and close()")
+    void testBackgroundCompactionFailurePoisonsEngine(@TempDir Path tempDir) throws Exception {
         FaultInjectingStorage faultStorage = new FaultInjectingStorage();
         DatabaseOptions compOpts = DatabaseOptions.defaults()
                 .withDurabilityMode(DurabilityMode.BUFFERED)
                 .withMemtableBytes(16_384L)
                 .withCompactionTrigger(2);
-        RecoveryResult rec = new RecoveryManager(faultStorage, dir2, compOpts).recover();
-        DefaultStorageEngine poisonedEngine = new DefaultStorageEngine(faultStorage, dir2, compOpts, rec);
+        RecoveryResult rec = new RecoveryManager(faultStorage, tempDir, compOpts).recover();
+        DefaultStorageEngine poisonedEngine = new DefaultStorageEngine(faultStorage, tempDir, compOpts, rec);
 
         for (int i = 0; i < 6; i++) {
             poisonedEngine.put(bytes("p1_" + i), bytes("v_" + "x".repeat(40)));
@@ -1038,7 +971,7 @@ class DefaultStorageEngineTest {
         assertThatThrownBy(() -> poisonedEngine.deleteRange(bytes("a"), bytes("z")))
                 .isInstanceOf(StorageException.class)
                 .satisfies(e -> assertThat(((StorageException) e).code()).isEqualTo(ErrorCode.POISONED));
-        try (io.jlsm.api.WriteBatch batch = io.jlsm.api.WriteBatch.create()) {
+        try (WriteBatch batch = WriteBatch.create()) {
             batch.put(bytes("b"), bytes("v"));
             assertThatThrownBy(() -> poisonedEngine.write(batch))
                     .isInstanceOf(StorageException.class)

@@ -13,6 +13,7 @@ import io.jlsm.manifest.TableMeta;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
 import io.jlsm.sst.TableHandle;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -68,8 +69,8 @@ class DefaultCompactorTest {
     }
 
     @Test
-    @DisplayName("Covers constructor validation, custom flusher rollback via deleteTableIfExists, cursor errors, and inner cursor states")
-    void testCustomFlusherRollbackOpenCursorFailuresAndInnerCursorStates() throws Exception {
+    @DisplayName("Validates constructor null checks and 3-arg buildSplit delegation")
+    void testConstructorValidationAndBuildSplitDelegation() throws Exception {
         assertThatThrownBy(() -> new DefaultCompactor((io.jlsm.sst.SSTableFlusher) null))
                 .isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new DefaultCompactor(null, storageIO, 4096L))
@@ -77,8 +78,20 @@ class DefaultCompactorTest {
         assertThatThrownBy(() -> new DefaultCompactor(tempDir, null, 4096L))
                 .isInstanceOf(NullPointerException.class);
 
-        // Custom SSTableFlusher rollback via polymorphic deleteTableIfExists (both clean and throwing IOException)
-        java.util.List<Long> deletedIds = new ArrayList<>();
+        List<InternalRecord> batch = List.of(put("ck-0001", "val-1", 1L), put("ck-0002", "val-2", 2L));
+        TableMeta mIn = flusher.build(91L, TestSupport.listCursor(batch));
+        try (DefaultTableHandle hIn = DefaultTableHandle.open(storageIO, flusher.sstPath(91L), mIn)) {
+            java.util.concurrent.atomic.AtomicLong idGen = new java.util.concurrent.atomic.AtomicLong(910L);
+            List<TableMeta> singleSplit = compactor.buildSplit(idGen::getAndIncrement, List.of(hIn), false);
+            assertThat(singleSplit).hasSize(1);
+            assertThat(Files.exists(flusher.sstPath(910L))).isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("Rolls back produced partitions on custom flusher StorageException, RuntimeException, and negative fileId")
+    void testBuildSplitRollbackOnFlusherAndFileIdFailures() throws Exception {
+        List<Long> deletedIds = new ArrayList<>();
         io.jlsm.sst.SSTableFlusher failSecondCustomFlusher = new io.jlsm.sst.SSTableFlusher() {
             int builds = 0;
             @Override
@@ -102,7 +115,7 @@ class DefaultCompactorTest {
         for (int i = 0; i < 160; i++) {
             batch.add(put(String.format("ck-%04d", i), "val-" + "x".repeat(40), i + 1L));
         }
-        TableMeta mIn = flusher.build(91L, new ListCursor(batch));
+        TableMeta mIn = flusher.build(91L, TestSupport.listCursor(batch));
         DefaultCompactor customCompactor = new DefaultCompactor(failSecondCustomFlusher);
         try (DefaultTableHandle hIn = DefaultTableHandle.open(storageIO, flusher.sstPath(91L), mIn)) {
             java.util.concurrent.atomic.AtomicLong idGen = new java.util.concurrent.atomic.AtomicLong(900L);
@@ -112,7 +125,6 @@ class DefaultCompactorTest {
             assertThat(Files.exists(flusher.sstPath(900L))).isFalse();
         }
 
-        // RuntimeException during 2nd partition triggers cleanupProducedTables and propagates
         io.jlsm.sst.SSTableFlusher runtimeFailFlusher = new io.jlsm.sst.SSTableFlusher() {
             int builds = 0;
             @Override
@@ -133,7 +145,6 @@ class DefaultCompactorTest {
             assertThat(Files.exists(flusher.sstPath(930L))).isFalse();
         }
 
-        // Negative fileId supplied on 2nd split triggers cleanup and throws IllegalArgumentException
         try (DefaultTableHandle hIn = DefaultTableHandle.open(storageIO, flusher.sstPath(91L), mIn)) {
             java.util.concurrent.atomic.AtomicInteger callNum = new java.util.concurrent.atomic.AtomicInteger();
             assertThatThrownBy(() -> compactor.buildSplit(
@@ -142,16 +153,11 @@ class DefaultCompactorTest {
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(Files.exists(flusher.sstPath(905L))).isFalse();
         }
+    }
 
-        // 3-arg buildSplit delegation
-        try (DefaultTableHandle hIn = DefaultTableHandle.open(storageIO, flusher.sstPath(91L), mIn)) {
-            java.util.concurrent.atomic.AtomicLong idGen = new java.util.concurrent.atomic.AtomicLong(910L);
-            List<TableMeta> singleSplit = compactor.buildSplit(idGen::getAndIncrement, List.of(hIn), false);
-            assertThat(singleSplit).hasSize(1);
-            assertThat(Files.exists(flusher.sstPath(910L))).isTrue();
-        }
-
-        // openCursors failure: closes already opened cursors (even when closing throws)
+    @Test
+    @DisplayName("Closes already-opened cursors when opening later table cursors throws or encounters null")
+    void testOpenCursorsFailureClosesOpenedCursors() throws Exception {
         java.util.concurrent.atomic.AtomicBoolean firstClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
         TableHandle hGood = stubHandle(1L, () -> new RecordCursor() {
             @Override public boolean advance() { return false; }
@@ -173,17 +179,19 @@ class DefaultCompactorTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThat(firstClosed.get()).isTrue();
 
-        // Null entry inside pinnedInputs throws NPE in openCursors
         List<TableHandle> withNull = new ArrayList<>();
         withNull.add(hGood);
         withNull.add(null);
         assertThatThrownBy(() -> compactor.build(922L, withNull, false))
                 .isInstanceOf(NullPointerException.class);
+    }
 
-        // PrependRecordCursor state transitions
+    @Test
+    @DisplayName("Covers PrependRecordCursor and SplitRecordCursor state transitions")
+    void testPrependAndSplitRecordCursorStateTransitions() throws Exception {
         DefaultCompactor.PrependRecordCursor prepend = new DefaultCompactor.PrependRecordCursor(
                 put("a", "1", 1L),
-                new ListCursor(List.of(put("b", "2", 2L))));
+                TestSupport.listCursor(List.of(put("b", "2", 2L))));
         assertThatThrownBy(prepend::current).isInstanceOf(IllegalStateException.class);
         assertThat(prepend.advance()).isTrue();
         assertThat(prepend.current().key()).isEqualTo(ByteKey.copyOf("a".getBytes(StandardCharsets.UTF_8)));
@@ -198,7 +206,7 @@ class DefaultCompactorTest {
         InternalRecord rd = InternalRecord.rangeDelete(
                 ByteKey.copyOf("c".getBytes(StandardCharsets.UTF_8)),
                 ByteKey.copyOf("d".getBytes(StandardCharsets.UTF_8)), 5L);
-        ListCursor src = new ListCursor(List.of(put("a", "x".repeat(100), 1L), rd, put("e", "z", 6L)));
+        RecordCursor src = TestSupport.listCursor(List.of(put("a", "x".repeat(100), 1L), rd, put("e", "z", 6L)));
         assertThat(src.advance()).isTrue();
         DefaultCompactor.SplitRecordCursor splitCursor = new DefaultCompactor.SplitRecordCursor(src, 4200L);
         assertThatThrownBy(splitCursor::current).isInstanceOf(IllegalStateException.class);
@@ -229,6 +237,7 @@ class DefaultCompactorTest {
             @Override public long maxSequence() { return 1L; }
             @Override public long recordCount() { return 1L; }
             @Override public long fileSize() { return 4096L; }
+            @Override public long indexBytes() { return 0L; }
             @Override public void pin() {}
             @Override public void unpin() {}
             @Override public boolean isClosed() { return false; }
@@ -243,26 +252,26 @@ class DefaultCompactorTest {
     @DisplayName("Merges 4 SSTables, deduplicates versions, and purges tombstones when retainTombstones = false")
     void testStandardCompactionPurgesTombstonesAndDeduplicates() throws Exception {
         // Table 1 (oldest): a@1="a1", b@2="b1", c@3="c1"
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("a", "a1", 1L),
                 put("b", "b1", 2L),
                 put("c", "c1", 3L)
         )));
 
         // Table 2: b@10="b2", d@11="d1"
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 put("b", "b2", 10L),
                 put("d", "d1", 11L)
         )));
 
         // Table 3: a@20=DELETE, c@21="c2"
-        TableMeta m3 = flusher.build(3L, new ListCursor(List.of(
+        TableMeta m3 = flusher.build(3L, TestSupport.listCursor(List.of(
                 del("a", 20L),
                 put("c", "c2", 21L)
         )));
 
         // Table 4 (newest): d@30=DELETE, e@31="e1"
-        TableMeta m4 = flusher.build(4L, new ListCursor(List.of(
+        TableMeta m4 = flusher.build(4L, TestSupport.listCursor(List.of(
                 del("d", 30L),
                 put("e", "e1", 31L)
         )));
@@ -307,11 +316,11 @@ class DefaultCompactorTest {
     @Test
     @DisplayName("Retains tombstones in output SSTable when retainTombstones = true")
     void testCompactionRetainsTombstonesWhenRequested() throws Exception {
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("k1", "v1", 1L),
                 put("k2", "v2", 2L)
         )));
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 del("k1", 10L)
         )));
 
@@ -343,11 +352,11 @@ class DefaultCompactorTest {
     @Test
     @DisplayName("Returns Optional.empty() and creates no file when all records are annihilated by tombstones")
     void testAllRecordsAnnihilatedByTombstonesReturnsEmpty() throws Exception {
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("k1", "v1", 1L),
                 put("k2", "v2", 2L)
         )));
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 del("k1", 10L),
                 del("k2", 11L)
         )));
@@ -369,7 +378,7 @@ class DefaultCompactorTest {
         assertThat(compactor.build(40L, List.of(), false)).isEmpty();
         assertThat(Files.exists(flusher.sstPath(40L))).isFalse();
 
-        TableMeta emptyMeta = flusher.build(1L, new ListCursor(List.of()));
+        TableMeta emptyMeta = flusher.build(1L, TestSupport.listCursor(List.of()));
         try (DefaultTableHandle emptyHandle = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), emptyMeta)) {
             Optional<TableMeta> res = compactor.build(41L, List.of(emptyHandle), false);
             assertThat(res).isEmpty();
@@ -392,8 +401,8 @@ class DefaultCompactorTest {
             }
         }
 
-        TableMeta m1 = flusher.build(1L, new ListCursor(batch1));
-        TableMeta m2 = flusher.build(2L, new ListCursor(batch2));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(batch1));
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(batch2));
 
         try (DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m1);
              DefaultTableHandle h2 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), m2)) {
@@ -424,8 +433,8 @@ class DefaultCompactorTest {
     @Test
     @DisplayName("FI-06: Crash during compaction cleans up .sst.tmp and preserves input SSTables")
     void testFaultInjectionDuringCompactionPreservesInputs() throws Exception {
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(put("k1", "v1", 1L))));
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(put("k2", "v2", 2L))));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(put("k1", "v1", 1L))));
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(put("k2", "v2", 2L))));
 
         FaultInjectingStorage faultStorage = new FaultInjectingStorage(storageIO);
         DefaultCompactor faultCompactor = new DefaultCompactor(tempDir, faultStorage);
@@ -456,7 +465,7 @@ class DefaultCompactorTest {
         assertThatThrownBy(() -> compactor.build(1L, null, false))
                 .isInstanceOf(NullPointerException.class);
 
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(put("k1", "v1", 1L))));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(put("k1", "v1", 1L))));
         DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m1);
         h1.close();
 
@@ -479,8 +488,8 @@ class DefaultCompactorTest {
             }
         }
 
-        TableMeta m1 = flusher.build(1L, new ListCursor(batch1));
-        TableMeta m2 = flusher.build(2L, new ListCursor(batch2));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(batch1));
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(batch2));
 
         try (DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m1);
              DefaultTableHandle h2 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), m2)) {
@@ -551,8 +560,8 @@ class DefaultCompactorTest {
         assertThat(compactor.buildSplit(nextId::getAndIncrement, List.of(), false, 8192L)).isEmpty();
         assertThat(nextId.get()).isEqualTo(200L);
 
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(put("k1", "v1", 1L))));
-        TableMeta m2 = flusher.build(2L, new ListCursor(List.of(del("k1", 5L))));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(put("k1", "v1", 1L))));
+        TableMeta m2 = flusher.build(2L, TestSupport.listCursor(List.of(del("k1", 5L))));
 
         try (DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m1);
              DefaultTableHandle h2 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), m2)) {
@@ -569,7 +578,7 @@ class DefaultCompactorTest {
         for (int i = 0; i < 160; i++) {
             batch.add(put(String.format("key-%04d", i), "payload-value-for-failure-test-" + i, i + 1L));
         }
-        TableMeta m1 = flusher.build(1L, new ListCursor(batch));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(batch));
 
         FaultInjectingStorage faultStorage = new FaultInjectingStorage(storageIO);
         DefaultCompactor faultCompactor = new DefaultCompactor(tempDir, faultStorage, 4500L);
@@ -613,7 +622,7 @@ class DefaultCompactorTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(customCompactor.buildSplit(() -> 99L, List.of(), false, 4096L)).isEmpty();
 
-        TableMeta m1 = flusher.build(1L, new ListCursor(List.of(put("k1", "v1", 1L))));
+        TableMeta m1 = flusher.build(1L, TestSupport.listCursor(List.of(put("k1", "v1", 1L))));
         try (DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m1)) {
             List<TableMeta> res = customCompactor.buildSplit(() -> 99L, List.of(h1), false, 4096L);
             assertThat(res).containsExactly(expectedMeta);
@@ -623,11 +632,11 @@ class DefaultCompactorTest {
     @Test
     @DisplayName("Minor compaction retains RangeDelete sharing fromKey with newer Put and prevents key resurrection")
     void testMinorCompactionRetainsSameFromKeyRangeDelete() throws Exception {
-        TableMeta m0 = flusher.build(1L, new ListCursor(List.of(put("b", "old-b", 2L))));
-        TableMeta m1 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta m0 = flusher.build(1L, TestSupport.listCursor(List.of(put("b", "old-b", 2L))));
+        TableMeta m1 = flusher.build(2L, TestSupport.listCursor(List.of(
                 new InternalRecord.RangeDelete(key("a"), key("z"), 5L)
         )));
-        TableMeta m2 = flusher.build(3L, new ListCursor(List.of(put("a", "new-a", 10L))));
+        TableMeta m2 = flusher.build(3L, TestSupport.listCursor(List.of(put("a", "new-a", 10L))));
 
         try (DefaultTableHandle h0 = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), m0);
              DefaultTableHandle h1 = DefaultTableHandle.open(storageIO, flusher.sstPath(2L), m1);
@@ -646,34 +655,6 @@ class DefaultCompactorTest {
         }
     }
 
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
-    }
-
     @Test
     @DisplayName("SplitRecordCursor packs records fitting exactly DATA_BLOCK_USABLE_PAYLOAD without spilling into extra block")
     void testSplitRecordCursorExactBlockPayloadFit() throws Exception {
@@ -681,7 +662,7 @@ class DefaultCompactorTest {
         InternalRecord r1 = InternalRecord.put(key("a"), new byte[2018], 1L);
         InternalRecord r2 = InternalRecord.put(key("b"), new byte[2030], 2L);
         // Header(32) + 1*Block(4096) + Bloom(32) + SparseIdx(8 + 1*(24+1) = 33) + Footer(36) = 4229 bytes
-        ListCursor src = new ListCursor(List.of(r1, r2));
+        RecordCursor src = TestSupport.listCursor(List.of(r1, r2));
         src.advance();
         DefaultCompactor.SplitRecordCursor cursor = new DefaultCompactor.SplitRecordCursor(src, 4300L);
         assertThat(cursor.advance()).isTrue();

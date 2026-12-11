@@ -10,6 +10,7 @@ import io.jlsm.manifest.TableMeta;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
 import io.jlsm.sst.TableHandle;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -100,7 +101,7 @@ class LeveledCompactionPlannerTest {
     @DisplayName("Assign level and levelOf correctly track table levels")
     void testAssignLevelAndLevelOf() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner();
-        TableHandle t1 = stubTable(101L, 1L, 5L, 5L, 1000L, "a", "c");
+        TableHandle t1 = TestSupport.stubTable(101L, 1L, 5L, 5L, 1000L, "a", "c");
 
         // Defaults to level 0
         assertThat(planner.levelOf(t1)).isEqualTo(0);
@@ -139,8 +140,8 @@ class LeveledCompactionPlannerTest {
         assertThat(minValid.targetFileSizeBytes()).isEqualTo(1L);
         minValid.assignLevel(0L, 0);
         minValid.assignLevel(1L, 1);
-        assertThat(minValid.levelOf(stubTable(0L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(0);
-        assertThat(minValid.levelOf(stubTable(1L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(1);
+        assertThat(minValid.levelOf(TestSupport.stubTable(0L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(0);
+        assertThat(minValid.levelOf(TestSupport.stubTable(1L, 1L, 1L, 1L, 1L, "a", "b"))).isEqualTo(1);
         assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 1, 3, 100L)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 2, 1, 100L)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new LeveledCompactionPlanner(2, 100L, 2, 3, 0L)).isInstanceOf(IllegalArgumentException.class);
@@ -148,16 +149,16 @@ class LeveledCompactionPlannerTest {
         assertThatThrownBy(() -> minValid.assignLevel(1L, 2)).isInstanceOf(IllegalArgumentException.class);
 
         // Unbounded keys (firstKey/lastKey empty) and deeper non-selected level table force retainTombstones=true
-        TableHandle noKeysL0_1 = stubTable(201L, 1L, 5L, 2L, 4000L, null, null);
-        TableHandle noKeysL0_2 = stubTable(202L, 6L, 10L, 2L, 4000L, null, null);
-        TableHandle noKeysL1 = stubTable(203L, 11L, 15L, 2L, 4000L, null, null);
-        TableHandle deeperL2 = stubTable(204L, 16L, 20L, 2L, 4000L, "z", "zz");
+        TableHandle noKeysL0_1 = TestSupport.stubTable(201L, 1L, 5L, 2L, 4000L, null, null);
+        TableHandle noKeysL0_2 = TestSupport.stubTable(202L, 6L, 10L, 2L, 4000L, null, null);
+        TableHandle noKeysL1 = TestSupport.stubTable(203L, 11L, 15L, 2L, 4000L, null, null);
+        TableHandle deeperL2 = TestSupport.stubTable(204L, 16L, 20L, 2L, 4000L, "z", "zz");
         planner.assignLevel(203L, 1);
         planner.assignLevel(204L, 2);
         Optional<CompactionPlan> unboundedPlan = planner.plan(List.of(
                 noKeysL0_1, noKeysL0_2,
-                stubTable(205L, 21L, 25L, 2L, 4000L, null, null),
-                stubTable(206L, 26L, 30L, 2L, 4000L, null, null),
+                TestSupport.stubTable(205L, 21L, 25L, 2L, 4000L, null, null),
+                TestSupport.stubTable(206L, 26L, 30L, 2L, 4000L, null, null),
                 noKeysL1, deeperL2));
         assertThat(unboundedPlan).isPresent();
         assertThat(unboundedPlan.get().selectedTables()).contains(noKeysL1);
@@ -165,12 +166,12 @@ class LeveledCompactionPlannerTest {
         assertThat(unboundedPlan.get().retainTombstones()).isTrue();
 
         // Also test when L0 keys ARE bounded, one L1 table has null keys (overlaps=true), and L2 blocks base purge
-        TableHandle boundedL0_1 = stubTable(301L, 1L, 5L, 2L, 4000L, "a", "b");
-        TableHandle boundedL0_2 = stubTable(302L, 6L, 10L, 2L, 4000L, "c", "d");
-        TableHandle boundedL0_3 = stubTable(303L, 11L, 15L, 2L, 4000L, "e", "f");
-        TableHandle boundedL0_4 = stubTable(304L, 16L, 20L, 2L, 4000L, "g", "h");
-        TableHandle partialNoKeysL1 = stubTable(305L, 21L, 25L, 2L, 4000L, "a", null);
-        TableHandle deepL5 = stubTable(306L, 26L, 30L, 2L, 4000L, "x", "z");
+        TableHandle boundedL0_1 = TestSupport.stubTable(301L, 1L, 5L, 2L, 4000L, "a", "b");
+        TableHandle boundedL0_2 = TestSupport.stubTable(302L, 6L, 10L, 2L, 4000L, "c", "d");
+        TableHandle boundedL0_3 = TestSupport.stubTable(303L, 11L, 15L, 2L, 4000L, "e", "f");
+        TableHandle boundedL0_4 = TestSupport.stubTable(304L, 16L, 20L, 2L, 4000L, "g", "h");
+        TableHandle partialNoKeysL1 = TestSupport.stubTable(305L, 21L, 25L, 2L, 4000L, "a", null);
+        TableHandle deepL5 = TestSupport.stubTable(306L, 26L, 30L, 2L, 4000L, "x", "z");
         planner.assignLevel(305L, 1);
         planner.assignLevel(306L, 5);
         Optional<CompactionPlan> l2Plan = planner.plan(List.of(
@@ -188,6 +189,7 @@ class LeveledCompactionPlannerTest {
             @Override public long maxSequence() { return 1L; }
             @Override public long recordCount() { return 1L; }
             @Override public long fileSize() { return 4096L; }
+            @Override public long indexBytes() { return 0L; }
             @Override public void pin() {}
             @Override public void unpin() {}
             @Override public boolean isClosed() { return false; }
@@ -201,9 +203,9 @@ class LeveledCompactionPlannerTest {
             @Override public void close() {}
         };
         List<TableHandle> l0Failing = List.of(
-                stubTable(1L, 1L, 1L, 1L, 4096L, "a", "b"),
-                stubTable(2L, 2L, 2L, 1L, 4096L, "c", "d"),
-                stubTable(3L, 3L, 3L, 1L, 4096L, "e", "f"),
+                TestSupport.stubTable(1L, 1L, 1L, 1L, 4096L, "a", "b"),
+                TestSupport.stubTable(2L, 2L, 2L, 1L, 4096L, "c", "d"),
+                TestSupport.stubTable(3L, 3L, 3L, 1L, 4096L, "e", "f"),
                 failingLastKey);
         assertThatThrownBy(() -> planner.plan(l0Failing))
                 .isInstanceOf(IllegalStateException.class)
@@ -216,26 +218,26 @@ class LeveledCompactionPlannerTest {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(4, 100_000L);
 
         // L0 tables (span key range "b" to "m")
-        TableHandle l0_1 = stubTable(1L, 101L, 110L, 5L, 4000L, "b", "d");
-        TableHandle l0_2 = stubTable(2L, 111L, 120L, 5L, 4000L, "c", "h");
-        TableHandle l0_3 = stubTable(3L, 121L, 130L, 5L, 4000L, "f", "k");
-        TableHandle l0_4 = stubTable(4L, 131L, 140L, 5L, 4000L, "i", "m");
+        TableHandle l0_1 = TestSupport.stubTable(1L, 101L, 110L, 5L, 4000L, "b", "d");
+        TableHandle l0_2 = TestSupport.stubTable(2L, 111L, 120L, 5L, 4000L, "c", "h");
+        TableHandle l0_3 = TestSupport.stubTable(3L, 121L, 130L, 5L, 4000L, "f", "k");
+        TableHandle l0_4 = TestSupport.stubTable(4L, 131L, 140L, 5L, 4000L, "i", "m");
 
         // L1 tables:
         // nonOverlapLeft: ["a", "a9"] -> does not overlap ["b", "m"]
-        TableHandle l1_left = stubTable(10L, 1L, 10L, 5L, 4000L, "a", "a9");
+        TableHandle l1_left = TestSupport.stubTable(10L, 1L, 10L, 5L, 4000L, "a", "a9");
         planner.assignLevel(10L, 1);
 
         // overlap1: ["c", "e"] -> overlaps ["b", "m"]
-        TableHandle l1_mid1 = stubTable(11L, 11L, 20L, 5L, 4000L, "c", "e");
+        TableHandle l1_mid1 = TestSupport.stubTable(11L, 11L, 20L, 5L, 4000L, "c", "e");
         planner.assignLevel(11L, 1);
 
         // overlap2: ["j", "n"] -> overlaps ["b", "m"]
-        TableHandle l1_mid2 = stubTable(12L, 21L, 30L, 5L, 4000L, "j", "n");
+        TableHandle l1_mid2 = TestSupport.stubTable(12L, 21L, 30L, 5L, 4000L, "j", "n");
         planner.assignLevel(12L, 1);
 
         // nonOverlapRight: ["p", "z"] -> does not overlap ["b", "m"]
-        TableHandle l1_right = stubTable(13L, 31L, 40L, 5L, 4000L, "p", "z");
+        TableHandle l1_right = TestSupport.stubTable(13L, 31L, 40L, 5L, 4000L, "p", "z");
         planner.assignLevel(13L, 1);
 
         // With only 3 L0 tables, should NOT trigger
@@ -263,12 +265,12 @@ class LeveledCompactionPlannerTest {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(2, 100_000L);
 
         // L0 tables spanning all keys
-        TableHandle l0_1 = stubTable(1L, 101L, 110L, 5L, 4000L, "a", "m");
-        TableHandle l0_2 = stubTable(2L, 111L, 120L, 5L, 4000L, "n", "z");
+        TableHandle l0_1 = TestSupport.stubTable(1L, 101L, 110L, 5L, 4000L, "a", "m");
+        TableHandle l0_2 = TestSupport.stubTable(2L, 111L, 120L, 5L, 4000L, "n", "z");
 
         // L1 tables: both overlap
-        TableHandle l1_1 = stubTable(3L, 1L, 50L, 5L, 4000L, "a", "m");
-        TableHandle l1_2 = stubTable(4L, 51L, 100L, 5L, 4000L, "n", "z");
+        TableHandle l1_1 = TestSupport.stubTable(3L, 1L, 50L, 5L, 4000L, "a", "m");
+        TableHandle l1_2 = TestSupport.stubTable(4L, 51L, 100L, 5L, 4000L, "n", "z");
         planner.assignLevel(3L, 1);
         planner.assignLevel(4L, 1);
 
@@ -286,14 +288,14 @@ class LeveledCompactionPlannerTest {
     void testTombstoneSafetyDeeperLevelPreventsPurge() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(2, 100_000L);
 
-        TableHandle l0_1 = stubTable(1L, 201L, 210L, 5L, 4000L, "a", "m");
-        TableHandle l0_2 = stubTable(2L, 211L, 220L, 5L, 4000L, "n", "z");
+        TableHandle l0_1 = TestSupport.stubTable(1L, 201L, 210L, 5L, 4000L, "a", "m");
+        TableHandle l0_2 = TestSupport.stubTable(2L, 211L, 220L, 5L, 4000L, "n", "z");
 
-        TableHandle l1_1 = stubTable(3L, 101L, 150L, 5L, 4000L, "a", "z");
+        TableHandle l1_1 = TestSupport.stubTable(3L, 101L, 150L, 5L, 4000L, "a", "z");
         planner.assignLevel(3L, 1);
 
         // L2 contains the oldest data in the database
-        TableHandle l2_oldest = stubTable(4L, 1L, 100L, 10L, 50_000L, "a", "z");
+        TableHandle l2_oldest = TestSupport.stubTable(4L, 1L, 100L, 10L, 50_000L, "a", "z");
         planner.assignLevel(4L, 2);
 
         Optional<CompactionPlan> planOpt = planner.plan(List.of(l0_1, l0_2, l1_1, l2_oldest));
@@ -314,20 +316,20 @@ class LeveledCompactionPlannerTest {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(4, 10_000L);
 
         // L0 has only 1 table (does not trigger L0)
-        TableHandle l0 = stubTable(1L, 1000L, 1010L, 5L, 2000L, "a", "z");
+        TableHandle l0 = TestSupport.stubTable(1L, 1000L, 1010L, 5L, 2000L, "a", "z");
 
         // L1 has 3 tables totaling 15_000 bytes (> 10_000 capacity)
-        TableHandle l1_a = stubTable(2L, 101L, 200L, 10L, 4000L, "a", "h");
-        TableHandle l1_b = stubTable(3L, 201L, 300L, 10L, 7000L, "i", "p"); // largest in L1
-        TableHandle l1_c = stubTable(4L, 301L, 400L, 10L, 4000L, "q", "z");
+        TableHandle l1_a = TestSupport.stubTable(2L, 101L, 200L, 10L, 4000L, "a", "h");
+        TableHandle l1_b = TestSupport.stubTable(3L, 201L, 300L, 10L, 7000L, "i", "p"); // largest in L1
+        TableHandle l1_c = TestSupport.stubTable(4L, 301L, 400L, 10L, 4000L, "q", "z");
         planner.assignLevel(2L, 1);
         planner.assignLevel(3L, 1);
         planner.assignLevel(4L, 1);
 
         // L2 has tables:
-        TableHandle l2_left = stubTable(5L, 1L, 50L, 10L, 5000L, "a", "g");
-        TableHandle l2_overlap = stubTable(6L, 51L, 99L, 10L, 5000L, "j", "m"); // overlaps l1_b ["i", "p"]
-        TableHandle l2_right = stubTable(7L, 100L, 100L, 10L, 5000L, "s", "z");
+        TableHandle l2_left = TestSupport.stubTable(5L, 1L, 50L, 10L, 5000L, "a", "g");
+        TableHandle l2_overlap = TestSupport.stubTable(6L, 51L, 99L, 10L, 5000L, "j", "m"); // overlaps l1_b ["i", "p"]
+        TableHandle l2_right = TestSupport.stubTable(7L, 100L, 100L, 10L, 5000L, "s", "z");
         planner.assignLevel(5L, 2);
         planner.assignLevel(6L, 2);
         planner.assignLevel(7L, 2);
@@ -347,15 +349,15 @@ class LeveledCompactionPlannerTest {
     void testRecordCompaction() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(2, 1000L);
 
-        TableHandle in1 = stubTable(1L, 1L, 10L, 5L, 100L, "a", "k");
-        TableHandle in2 = stubTable(2L, 11L, 20L, 5L, 100L, "l", "z");
+        TableHandle in1 = TestSupport.stubTable(1L, 1L, 10L, 5L, 100L, "a", "k");
+        TableHandle in2 = TestSupport.stubTable(2L, 11L, 20L, 5L, 100L, "l", "z");
         planner.assignLevel(1L, 0);
         planner.assignLevel(2L, 0);
 
         CompactionPlan plan = new CompactionPlan(List.of(in1, in2), 4096L, true, 0);
 
-        TableHandle out1 = stubTable(10L, 1L, 15L, 5L, 150L, "a", "m");
-        TableHandle out2 = stubTable(11L, 16L, 20L, 5L, 150L, "n", "z");
+        TableHandle out1 = TestSupport.stubTable(10L, 1L, 15L, 5L, 150L, "a", "m");
+        TableHandle out2 = TestSupport.stubTable(11L, 16L, 20L, 5L, 150L, "n", "z");
 
         planner.recordCompaction(plan, List.of(out1, out2));
 
@@ -370,8 +372,8 @@ class LeveledCompactionPlannerTest {
     @DisplayName("planFullCompaction includes all live tables and purges tombstones")
     void testPlanFullCompaction() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner();
-        TableHandle t1 = stubTable(1L, 1L, 10L, 5L, 100L, "a", "k");
-        TableHandle t2 = stubTable(2L, 11L, 20L, 5L, 100L, "l", "z");
+        TableHandle t1 = TestSupport.stubTable(1L, 1L, 10L, 5L, 100L, "a", "k");
+        TableHandle t2 = TestSupport.stubTable(2L, 11L, 20L, 5L, 100L, "l", "z");
 
         Optional<CompactionPlan> fullPlanOpt = planner.planFullCompaction(List.of(t2, t1));
         assertThat(fullPlanOpt).isPresent();
@@ -387,8 +389,8 @@ class LeveledCompactionPlannerTest {
     @DisplayName("currentLevelSizeBytes and levelCompactionScore accurately compute metrics")
     void testMetricsCalculation() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(4, 5000L);
-        TableHandle t1 = stubTable(1L, 1L, 10L, 5L, 1500L, "a", "b");
-        TableHandle t2 = stubTable(2L, 11L, 20L, 5L, 2500L, "c", "d");
+        TableHandle t1 = TestSupport.stubTable(1L, 1L, 10L, 5L, 1500L, "a", "b");
+        TableHandle t2 = TestSupport.stubTable(2L, 11L, 20L, 5L, 2500L, "c", "d");
         planner.assignLevel(1L, 1);
         planner.assignLevel(2L, 1);
 
@@ -404,8 +406,8 @@ class LeveledCompactionPlannerTest {
     void testHandlesWithoutKeyBounds() {
         LeveledCompactionPlanner planner = new LeveledCompactionPlanner(2, 1000L);
 
-        TableHandle t1 = stubTable(1L, 1L, 10L, 5L, 100L, null, null);
-        TableHandle t2 = stubTable(2L, 11L, 20L, 5L, 100L, null, null);
+        TableHandle t1 = TestSupport.stubTable(1L, 1L, 10L, 5L, 100L, null, null);
+        TableHandle t2 = TestSupport.stubTable(2L, 11L, 20L, 5L, 100L, null, null);
 
         Optional<CompactionPlan> planOpt = planner.plan(List.of(t1, t2));
         assertThat(planOpt).isPresent();
@@ -416,11 +418,11 @@ class LeveledCompactionPlannerTest {
     @DisplayName("End-to-end integration: LeveledCompactionPlanner + DefaultCompactor produces compacted tables")
     void testEndToEndCompactionWithDefaultCompactor() throws Exception {
         // Build 2 tables using real flusher on disk
-        TableMeta meta1 = flusher.build(1L, new ListCursor(List.of(
+        TableMeta meta1 = flusher.build(1L, TestSupport.listCursor(List.of(
                 put("user1", "alice", 1L),
                 put("user2", "bob", 2L)
         )));
-        TableMeta meta2 = flusher.build(2L, new ListCursor(List.of(
+        TableMeta meta2 = flusher.build(2L, TestSupport.listCursor(List.of(
                 put("user1", "alice_updated", 3L),
                 del("user2", 4L)
         )));
@@ -483,65 +485,6 @@ class LeveledCompactionPlannerTest {
         );
     }
 
-    private static TableHandle stubTable(
-            long id,
-            long minSeq,
-            long maxSeq,
-            long recordCount,
-            long fileSize,
-            String firstKey,
-            String lastKey
-    ) {
-        return new TableHandle() {
-            @Override public long id() { return id; }
-            @Override public long minSequence() { return minSeq; }
-            @Override public long maxSequence() { return maxSeq; }
-            @Override public long recordCount() { return recordCount; }
-            @Override public long fileSize() { return fileSize; }
-            @Override public void pin() {}
-            @Override public void unpin() {}
-            @Override public boolean isClosed() { return false; }
-            @Override public Optional<InternalRecord> get(ByteKey key) { return Optional.empty(); }
-            @Override public RecordCursor scan(ByteKey fromKey, ByteKey toKey) { throw new UnsupportedOperationException(); }
-            @Override public Optional<ByteKey> firstKey() {
-                return firstKey == null ? Optional.empty() : Optional.of(ByteKey.copyOf(firstKey.getBytes(StandardCharsets.UTF_8)));
-            }
-            @Override public Optional<ByteKey> lastKey() {
-                return lastKey == null ? Optional.empty() : Optional.of(ByteKey.copyOf(lastKey.getBytes(StandardCharsets.UTF_8)));
-            }
-            @Override public List<RangeTombstone> rangeTombstones() { return List.of(); }
-            @Override public void close() {}
-        };
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
-    }
-
     @Test
     @DisplayName("Kills boundary mutants: exact score==1.0, exact inclusive key overlap, maxLevels-1 deeper check, and error message range")
     void testScoreThresholdOverlapEdgesAndMaxLevelDeeperCheck() {
@@ -553,24 +496,24 @@ class LeveledCompactionPlannerTest {
                 .hasMessageContaining("[0, 3]");
 
         // Score == 1.0 (10_000 / 10_000) does NOT trigger; 10_001 DOES trigger
-        TableHandle atCap = stubTable(10L, 1L, 10L, 5L, 10_000L, "a", "z");
+        TableHandle atCap = TestSupport.stubTable(10L, 1L, 10L, 5L, 10_000L, "a", "z");
         planner.assignLevel(10L, 1);
         assertThat(planner.plan(List.of(atCap))).isEmpty();
 
-        TableHandle overCap = stubTable(11L, 11L, 20L, 5L, 10_001L, "a", "z");
+        TableHandle overCap = TestSupport.stubTable(11L, 11L, 20L, 5L, 10_001L, "a", "z");
         planner.assignLevel(11L, 1);
         Optional<CompactionPlan> triggered = planner.plan(List.of(overCap));
         assertThat(triggered).isPresent();
 
         // Exact inclusive boundary overlap on tMax == minKey and tMin == maxKey
-        TableHandle l0_1 = stubTable(21L, 101L, 110L, 2L, 1000L, "m", "n");
-        TableHandle l0_2 = stubTable(22L, 111L, 120L, 2L, 1000L, "n", "o");
-        TableHandle l0_3 = stubTable(23L, 121L, 130L, 2L, 1000L, "o", "p");
-        TableHandle l0_4 = stubTable(24L, 131L, 140L, 2L, 1000L, "m", "p");
-        TableHandle l1TouchLeft = stubTable(31L, 1L, 5L, 2L, 1000L, "a", "m");   // tMax == "m" == minKey
-        TableHandle l1TouchRight = stubTable(32L, 6L, 10L, 2L, 1000L, "p", "z"); // tMin == "p" == maxKey
-        TableHandle l1Before = stubTable(33L, 11L, 15L, 2L, 1000L, "a", "l");    // tMax < "m"
-        TableHandle l1After = stubTable(34L, 16L, 20L, 2L, 1000L, "q", "z");     // tMin > "p"
+        TableHandle l0_1 = TestSupport.stubTable(21L, 101L, 110L, 2L, 1000L, "m", "n");
+        TableHandle l0_2 = TestSupport.stubTable(22L, 111L, 120L, 2L, 1000L, "n", "o");
+        TableHandle l0_3 = TestSupport.stubTable(23L, 121L, 130L, 2L, 1000L, "o", "p");
+        TableHandle l0_4 = TestSupport.stubTable(24L, 131L, 140L, 2L, 1000L, "m", "p");
+        TableHandle l1TouchLeft = TestSupport.stubTable(31L, 1L, 5L, 2L, 1000L, "a", "m");   // tMax == "m" == minKey
+        TableHandle l1TouchRight = TestSupport.stubTable(32L, 6L, 10L, 2L, 1000L, "p", "z"); // tMin == "p" == maxKey
+        TableHandle l1Before = TestSupport.stubTable(33L, 11L, 15L, 2L, 1000L, "a", "l");    // tMax < "m"
+        TableHandle l1After = TestSupport.stubTable(34L, 16L, 20L, 2L, 1000L, "q", "z");     // tMin > "p"
         planner.assignLevel(31L, 1);
         planner.assignLevel(32L, 1);
         planner.assignLevel(33L, 1);
@@ -581,8 +524,8 @@ class LeveledCompactionPlannerTest {
 
         // Deeper level boundary: sourceLevel=1 -> targetLevel=2, maxLevels=4 -> loop checks l=3 (maxLevels-1)
         // Give L3 a high minSequence (> selected maxSeq) so ONLY the l < maxLevels loop catches deeper L3 table!
-        TableHandle srcL1 = stubTable(41L, 1L, 50L, 10L, 15_000L, "a", "m");
-        TableHandle l3Deep = stubTable(42L, 9000L, 9010L, 5L, 1000L, "a", "z");
+        TableHandle srcL1 = TestSupport.stubTable(41L, 1L, 50L, 10L, 15_000L, "a", "m");
+        TableHandle l3Deep = TestSupport.stubTable(42L, 9000L, 9010L, 5L, 1000L, "a", "z");
         planner.assignLevel(41L, 1);
         planner.assignLevel(42L, 3);
         CompactionPlan deeperPlan = planner.plan(List.of(srcL1, l3Deep)).orElseThrow();
@@ -603,10 +546,10 @@ class LeveledCompactionPlannerTest {
                     default -> null;
                 });
         resolverPlanner.assignLevel(4L, 2);
-        assertThat(resolverPlanner.levelOf(stubTable(1L, 1, 1, 1, 100, "a", "b"))).isEqualTo(0);
-        assertThat(resolverPlanner.levelOf(stubTable(2L, 1, 1, 1, 100, "a", "b"))).isEqualTo(0);
-        assertThat(resolverPlanner.levelOf(stubTable(3L, 1, 1, 1, 100, "a", "b"))).isEqualTo(3);
-        assertThat(resolverPlanner.levelOf(stubTable(4L, 1, 1, 1, 100, "a", "b"))).isEqualTo(2);
+        assertThat(resolverPlanner.levelOf(TestSupport.stubTable(1L, 1, 1, 1, 100, "a", "b"))).isEqualTo(0);
+        assertThat(resolverPlanner.levelOf(TestSupport.stubTable(2L, 1, 1, 1, 100, "a", "b"))).isEqualTo(0);
+        assertThat(resolverPlanner.levelOf(TestSupport.stubTable(3L, 1, 1, 1, 100, "a", "b"))).isEqualTo(3);
+        assertThat(resolverPlanner.levelOf(TestSupport.stubTable(4L, 1, 1, 1, 100, "a", "b"))).isEqualTo(2);
 
         // levelCapacityBytes message range
         assertThatThrownBy(() -> resolverPlanner.levelCapacityBytes(4))
@@ -614,36 +557,36 @@ class LeveledCompactionPlannerTest {
                 .hasMessageContaining("[0, 3]");
 
         // recordCompaction clamps target level at maxLevels - 1 when tierIndex >= maxLevels - 1
-        TableHandle tOut = stubTable(99L, 1, 5, 1, 100, "a", "b");
-        resolverPlanner.recordCompaction(new CompactionPlan(List.of(stubTable(98L, 1, 5, 1, 100, "a", "b")), 4096L, true, 3), List.of(tOut));
+        TableHandle tOut = TestSupport.stubTable(99L, 1, 5, 1, 100, "a", "b");
+        resolverPlanner.recordCompaction(new CompactionPlan(List.of(TestSupport.stubTable(98L, 1, 5, 1, 100, "a", "b")), 4096L, true, 3), List.of(tOut));
         assertThat(resolverPlanner.levelOf(tOut)).isEqualTo(3);
 
         // currentLevelSizeBytes handles null handle in list and filters to matching level only
         List<TableHandle> mixed = new ArrayList<>();
         mixed.add(null);
-        mixed.add(stubTable(2L, 1, 1, 1, 500L, "a", "b")); // level 0
-        mixed.add(stubTable(3L, 1, 1, 1, 777L, "a", "b")); // level 3
+        mixed.add(TestSupport.stubTable(2L, 1, 1, 1, 500L, "a", "b")); // level 0
+        mixed.add(TestSupport.stubTable(3L, 1, 1, 1, 777L, "a", "b")); // level 3
         assertThat(resolverPlanner.currentLevelSizeBytes(3, mixed)).isEqualTo(777L);
 
         // L2 (maxLevels - 2) over capacity triggers L2 -> L3 compaction, whereas L3 (maxLevels - 1) over capacity never triggers
         LeveledCompactionPlanner lvl4 = new LeveledCompactionPlanner(4, 1000L, 2, 4, 512L);
-        TableHandle l2Big = stubTable(10L, 1, 10, 1, 2001L, "m", "n"); // L2 capacity = 2000
+        TableHandle l2Big = TestSupport.stubTable(10L, 1, 10, 1, 2001L, "m", "n"); // L2 capacity = 2000
         lvl4.assignLevel(10L, 2);
         Optional<CompactionPlan> l2Plan = lvl4.plan(List.of(l2Big));
         assertThat(l2Plan).isPresent();
         assertThat(l2Plan.get().tierIndex()).isEqualTo(2);
 
         LeveledCompactionPlanner bottomOnly = new LeveledCompactionPlanner(4, 1000L, 2, 4, 512L);
-        TableHandle l3Huge = stubTable(11L, 1, 10, 1, 999_999L, "a", "z");
+        TableHandle l3Huge = TestSupport.stubTable(11L, 1, 10, 1, 999_999L, "a", "z");
         bottomOnly.assignLevel(11L, 3);
         assertThat(bottomOnly.plan(List.of(l3Huge))).isEmpty();
 
         // findKeyBounds with out-of-order L0 tables computes true min and max keys across all tables
         LeveledCompactionPlanner boundsPlanner = new LeveledCompactionPlanner(2, 10_000L);
-        TableHandle l0Mid = stubTable(20L, 20L, 25L, 1, 500L, "m", "n");
-        TableHandle l0WideLeft = stubTable(21L, 30L, 40L, 1, 500L, "b", "x"); // min="b", max="x"
-        TableHandle l1TouchB = stubTable(22L, 10L, 15L, 1, 500L, "a", "b");   // overlaps min="b"
-        TableHandle l1TouchX = stubTable(23L, 5L, 9L, 1, 500L, "x", "z");    // overlaps max="x"
+        TableHandle l0Mid = TestSupport.stubTable(20L, 20L, 25L, 1, 500L, "m", "n");
+        TableHandle l0WideLeft = TestSupport.stubTable(21L, 30L, 40L, 1, 500L, "b", "x"); // min="b", max="x"
+        TableHandle l1TouchB = TestSupport.stubTable(22L, 10L, 15L, 1, 500L, "a", "b");   // overlaps min="b"
+        TableHandle l1TouchX = TestSupport.stubTable(23L, 5L, 9L, 1, 500L, "x", "z");    // overlaps max="x"
         boundsPlanner.assignLevel(22L, 1);
         boundsPlanner.assignLevel(23L, 1);
         CompactionPlan bPlan = boundsPlanner.plan(List.of(l0Mid, l0WideLeft, l1TouchB, l1TouchX)).orElseThrow();
@@ -651,9 +594,9 @@ class LeveledCompactionPlannerTest {
 
         // isBaseGenerationIncluded: unselected table with minSequence == maxSelectedMaxSeq -> includesBaseGeneration() == false
         LeveledCompactionPlanner basePlanner = new LeveledCompactionPlanner(2, 10_000L);
-        TableHandle s1 = stubTable(30L, 1L, 10L, 1, 500L, "a", "b");
-        TableHandle s2 = stubTable(31L, 20L, 30L, 1, 500L, "c", "d");
-        TableHandle unselEqMax = stubTable(32L, 30L, 40L, 1, 500L, "y", "z"); // minSeq == 30 == max(10, 30)
+        TableHandle s1 = TestSupport.stubTable(30L, 1L, 10L, 1, 500L, "a", "b");
+        TableHandle s2 = TestSupport.stubTable(31L, 20L, 30L, 1, 500L, "c", "d");
+        TableHandle unselEqMax = TestSupport.stubTable(32L, 30L, 40L, 1, 500L, "y", "z"); // minSeq == 30 == max(10, 30)
         basePlanner.assignLevel(32L, 1);
         CompactionPlan eqPlan = basePlanner.plan(List.of(s1, s2, unselEqMax)).orElseThrow();
         assertThat(eqPlan.includesBaseGeneration()).isFalse();

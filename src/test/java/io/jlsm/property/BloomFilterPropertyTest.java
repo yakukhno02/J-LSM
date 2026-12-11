@@ -9,6 +9,7 @@ import io.jlsm.manifest.TableMeta;
 import io.jlsm.sst.BloomFilter;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
+import io.jlsm.testutil.TestSupport;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
@@ -111,7 +112,7 @@ public class BloomFilterPropertyTest {
                         (seq % 4 == 0) ? RecordKind.DELETE : RecordKind.PUT, seq++));
             }
 
-            TableMeta meta = flusher.build(1L, new ListCursor(records));
+            TableMeta meta = flusher.build(1L, TestSupport.listCursor(records));
             try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), meta)) {
                 assertThat(handle.bloomFilter()).isNotNull();
                 assertThat(handle.bloomFilter().insertedCount()).isEqualTo(records.size());
@@ -137,33 +138,5 @@ public class BloomFilterPropertyTest {
                 } catch (IOException ignored) {}
             });
         } catch (IOException ignored) {}
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
     }
 }

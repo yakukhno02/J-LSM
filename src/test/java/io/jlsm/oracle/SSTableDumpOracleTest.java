@@ -9,6 +9,7 @@ import io.jlsm.internal.model.InternalRecord;
 import io.jlsm.internal.model.RecordCursor;
 import io.jlsm.internal.model.RecordKind;
 import io.jlsm.sst.DefaultSSTableFlusher;
+import io.jlsm.testutil.TestSupport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -85,7 +86,7 @@ class SSTableDumpOracleTest {
             records.add(put(String.format("k-%04d", i), "payload-data-" + i, i + 1L));
         }
 
-        flusher.build(2L, new ListCursor(records));
+        flusher.build(2L, TestSupport.listCursor(records));
         Path sstPath = flusher.sstPath(2L);
 
         SSTableDumpOracle.DumpReport report = SSTableDumpOracle.inspectAndValidate(storageIO, sstPath);
@@ -114,33 +115,5 @@ class SSTableDumpOracleTest {
                     assertThat(e.code()).isEqualTo(ErrorCode.CORRUPTION);
                     assertThat(e.getMessage()).contains("Non-zero padding byte");
                 });
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
     }
 }

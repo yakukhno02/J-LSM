@@ -18,6 +18,7 @@ import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.DefaultTableHandle;
 import io.jlsm.sst.SparseIndex;
 import io.jlsm.sst.TableHandle;
+import io.jlsm.testutil.TestSupport;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
@@ -104,7 +105,7 @@ public class SSTablePropertyTest {
             StandardStorageIO storageIO = new StandardStorageIO();
             DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, storageIO);
 
-            TableMeta meta = flusher.build(1L, new ListCursor(records));
+            TableMeta meta = flusher.build(1L, TestSupport.listCursor(records));
             Path sstPath = flusher.sstPath(1L);
 
             SSTableDumpOracle.DumpReport report = SSTableDumpOracle.inspectAndValidate(storageIO, sstPath);
@@ -134,7 +135,7 @@ public class SSTablePropertyTest {
             StandardStorageIO storageIO = new StandardStorageIO();
             DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, storageIO);
 
-            TableMeta meta = flusher.build(1L, new ListCursor(records));
+            TableMeta meta = flusher.build(1L, TestSupport.listCursor(records));
             try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), meta)) {
                 List<BlockMeta> blocks = handle.sparseIndex().blocks();
                 assertThat(blocks).isNotEmpty();
@@ -162,7 +163,7 @@ public class SSTablePropertyTest {
             StandardStorageIO storageIO = new StandardStorageIO();
             DefaultSSTableFlusher flusher = new DefaultSSTableFlusher(tempDir, storageIO);
 
-            TableMeta meta = flusher.build(1L, new ListCursor(records));
+            TableMeta meta = flusher.build(1L, TestSupport.listCursor(records));
             try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, flusher.sstPath(1L), meta)) {
                 List<BlockMeta> blocks = handle.sparseIndex().blocks();
 
@@ -242,7 +243,7 @@ public class SSTablePropertyTest {
                     // Collapse identical (key, same seq) doesn't happen since seq monotonically increases,
                     // wait: DefaultSSTableFlusher preserves same-key records ordered by seq desc.
                     long id = nextFileId++;
-                    TableMeta meta = flusher.build(id, new ListCursor(tableRecords));
+                    TableMeta meta = flusher.build(id, TestSupport.listCursor(tableRecords));
                     handles.add(DefaultTableHandle.open(storageIO, flusher.sstPath(id), meta));
                 }
 
@@ -331,7 +332,7 @@ public class SSTablePropertyTest {
                         continue;
                     }
                     long id = nextFileId++;
-                    TableMeta meta = flusher.build(id, new ListCursor(new ArrayList<>(memTableBatch.values())));
+                    TableMeta meta = flusher.build(id, TestSupport.listCursor(new ArrayList<>(memTableBatch.values())));
                     handles.add(DefaultTableHandle.open(storageIO, flusher.sstPath(id), meta));
                 }
 
@@ -378,7 +379,7 @@ public class SSTablePropertyTest {
                 records.add(new InternalRecord.Put(bk, val, i + 1L));
             }
 
-            TableMeta meta = flusher.build(101L, new ListCursor(records));
+            TableMeta meta = flusher.build(101L, TestSupport.listCursor(records));
             assertThat(meta.fileSize()).isGreaterThan(4096L);
 
             Path sstPath = tempDir.resolve(String.format("%06d.sst", 101L));
@@ -426,7 +427,7 @@ public class SSTablePropertyTest {
                 records.add(new InternalRecord.Put(ByteKey.copyOf(rawKeys[i]), new byte[]{(byte) (i * 10)}, i + 1L));
             }
 
-            TableMeta meta = flusher.build(202L, new ListCursor(records));
+            TableMeta meta = flusher.build(202L, TestSupport.listCursor(records));
             Path sstPath = tempDir.resolve(String.format("%06d.sst", 202L));
             try (DefaultTableHandle handle = DefaultTableHandle.open(storageIO, sstPath, meta)) {
                 ByteKey from = ByteKey.copyOf(new byte[]{0x7F});
@@ -471,33 +472,5 @@ public class SSTablePropertyTest {
             });
         } catch (IOException ignored) {
         }
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final Iterator<InternalRecord> it;
-        private InternalRecord cur;
-
-        ListCursor(List<InternalRecord> list) {
-            this.it = list.iterator();
-        }
-
-        @Override
-        public boolean advance() {
-            if (it.hasNext()) {
-                cur = it.next();
-                return true;
-            }
-            cur = null;
-            return false;
-        }
-
-        @Override
-        public InternalRecord current() {
-            if (cur == null) throw new IllegalStateException("EOF");
-            return cur;
-        }
-
-        @Override
-        public void close() {}
     }
 }

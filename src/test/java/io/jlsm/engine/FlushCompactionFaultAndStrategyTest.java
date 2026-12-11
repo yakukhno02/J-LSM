@@ -28,6 +28,7 @@ import io.jlsm.manifest.ManifestSnapshot;
 import io.jlsm.manifest.ManifestStore;
 import io.jlsm.manifest.TableMeta;
 import io.jlsm.manifest.WalMeta;
+import io.jlsm.testutil.TestSupport;
 import io.jlsm.sst.DefaultSSTableFlusher;
 import io.jlsm.sst.TableHandle;
 import io.jlsm.wal.DefaultWalWriter;
@@ -149,7 +150,7 @@ class FlushCompactionFaultAndStrategyTest {
 
         // Hand-craft SSTable 2 with key k -> v2 at sequence 2
         List<InternalRecord> sstRecords = List.of(InternalRecord.put(ByteKey.copyOf(bytes("k")), bytes("v2"), 2L));
-        TableMeta sstMeta = new DefaultSSTableFlusher(dir, storage).build(2L, new ListCursor(sstRecords));
+        TableMeta sstMeta = new DefaultSSTableFlusher(dir, storage).build(2L, TestSupport.listCursor(sstRecords));
 
         // MANIFEST lists WAL 1 (sealed) + SSTable 2
         Path manifestPath = dir.resolve(RecoveryManager.MANIFEST_FILE_NAME);
@@ -562,27 +563,5 @@ class FlushCompactionFaultAndStrategyTest {
                     .sorted()
                     .toList();
         }
-    }
-
-    private static final class ListCursor implements RecordCursor {
-        private final List<InternalRecord> records;
-        private int index = -1;
-
-        ListCursor(List<InternalRecord> records) {
-            this.records = records;
-        }
-
-        @Override
-        public boolean advance() {
-            return ++index < records.size();
-        }
-
-        @Override
-        public InternalRecord current() {
-            return records.get(index);
-        }
-
-        @Override
-        public void close() {}
     }
 }

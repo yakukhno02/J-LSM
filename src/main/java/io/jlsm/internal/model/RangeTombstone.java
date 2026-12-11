@@ -20,13 +20,16 @@ public record RangeTombstone(ByteKey fromKey, ByteKey toKey, long sequenceNumber
     }
 
     public boolean covers(ByteKey targetKey, long targetSequence) {
-        Objects.requireNonNull(targetKey, "targetKey cannot be null");
-        return fromKey.compareTo(targetKey) <= 0
-                && targetKey.compareTo(toKey) < 0
-                && sequenceNumber > targetSequence;
+        return containsKey(fromKey, toKey, targetKey) && sequenceNumber > targetSequence;
     }
 
     public boolean containsKey(ByteKey targetKey) {
+        return containsKey(fromKey, toKey, targetKey);
+    }
+
+    public static boolean containsKey(ByteKey fromKey, ByteKey toKey, ByteKey targetKey) {
+        Objects.requireNonNull(fromKey, "fromKey cannot be null");
+        Objects.requireNonNull(toKey, "toKey cannot be null");
         Objects.requireNonNull(targetKey, "targetKey cannot be null");
         return fromKey.compareTo(targetKey) <= 0 && targetKey.compareTo(toKey) < 0;
     }
