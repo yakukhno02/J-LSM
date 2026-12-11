@@ -837,8 +837,8 @@ public final class DefaultStorageEngine implements KVDatabase {
         backgroundWorker.submit(() -> {
             try {
                 performCompaction(false);
-            } catch (StorageException ignored) {
-                // performCompaction routes failures through failMaintenance
+            } catch (StorageException recordedByFailMaintenance) {
+                // performCompaction already routes failures through failMaintenance
             } catch (Throwable t) {
                 failMaintenance("background compaction", true, t);
             }

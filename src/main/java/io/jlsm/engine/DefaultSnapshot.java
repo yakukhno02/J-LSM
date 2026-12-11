@@ -182,12 +182,6 @@ public final class DefaultSnapshot implements Snapshot {
                 for (ManagedIterator it : List.copyOf(openIterators)) {
                     try {
                         it.close();
-                    } catch (RuntimeException e) {
-                        if (firstFailure == null) {
-                            firstFailure = e;
-                        } else {
-                            firstFailure.addSuppressed(e);
-                        }
                     } catch (StorageException e) {
                         IllegalStateException wrapped = new IllegalStateException(
                                 "Failed closing snapshot iterator", e);

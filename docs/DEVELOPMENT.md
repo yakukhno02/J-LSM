@@ -75,7 +75,7 @@ flowchart TD
 
 | Модуль | Пакет | Відповідальний | Вхідні залежності | Що надає назовні |
 | :---- | :---- | :---- | :---- | :---- |
-| **I/O Abstraction** | `io.jlsm.internal.io` | **Dev 2** | `java.nio.channels` | Інтерфейси `StorageIO`, `ChannelIO`, `ChannelIOUtils`, `FaultInjectingStorage` |
+| **I/O Abstraction** | `io.jlsm.internal.io` | **Dev 2** | `java.nio.channels` | Інтерфейси `StorageIO`, `ChannelIO`, `ChannelIOUtils`, `LockHandle` (і тестовий `FaultInjectingStorage` у `src/test/java`) |
 | **Shared Model** | `io.jlsm.internal.model` | **Спільно** | Немає | `ByteKey`, `InternalRecord`, `RecordKind`, `KeyRange`, `RangeTombstone`, `RecordLimits` |
 | **MemTable** | `io.jlsm.mem` | **Dev 1** | `internal.model` | Сортована пам'ять `ConcurrentSkipListMap`, MVCC-курсори для scan, діапазонні надгробки |
 | **WriteBatch & Snapshots** | `io.jlsm.api`, `engine`, `mem` | **Dev 1** | `wal`, `mem`, `sst` | Атомарний пакетний запис (WriteBatch) та консистентні знімки (Snapshot, Scope Extension) |
@@ -270,7 +270,8 @@ public record StorageMetrics(
 > * **Порожні ключі:** усі ключі (`put`, `get`, `delete`, `WriteBatch`, `Snapshot`) та межі `deleteRange` або непорожні межі `scan` не можуть бути `null` чи `new byte[0]` (`IllegalArgumentException` через `RecordLimits`). `null` дозволено лише як необмежений край у `scan(fromKey, toKey)`.
 > * **Ліміт 4063 B:** сумарна довжина `key + value` або `fromKey + toKey` не перевищує `4063` байтів (`RecordLimits.MAX_KEY_VALUE_TOTAL_BYTES`) і перевіряється до виділення `sequence`.
 > * **Ресурси та закриття БД:** `Snapshot` і `ClosableIterator` повинні закриватися; при перевищенні `maxOpenScans` або `maxSnapshotBytes` кидається `StorageException(ErrorCode.LIMIT_EXCEEDED)`. Після `KVDatabase.close()` відкриті ітератори (`db.scan` і `snapshot.scan`) у `hasNext()`/`next()` кидають `StorageException(ErrorCode.CLOSED)`; власний `iterator.close()` завершує обхід тихо (`hasNext() == false`).
-> * **`WriteBatch`:** не потокобезпечний, не очищується автоматично при `db.write(batch)` (повторний запис повторює операції до виклику `clear()`), кидає `IllegalStateException` після `close()`.
+> * **`WriteBatch` / `Snapshot` vs `KVDatabase` після `close()`:** `WriteBatch` не потокобезпечний, не очищується автоматично при `db.write(batch)` (повторний запис повторює операції до виклику `clear()`). Виклик локально закритих `WriteBatch` / `Snapshot` кидає `IllegalStateException`, тоді як звернення до закритої `KVDatabase` чи до курсорів після `KVDatabase.close()` кидає `StorageException(ErrorCode.CLOSED)`.
+> * **`DatabaseOptions` (`with...`) та `jqwik` seeds:** конфігурація реалізована як незмінний `record` з `with...`-методами та негайною валідацією (замість окремого `Builder`); у `jqwik` фіксовані `seed` зберігаються для регресійної детермінованості поряд із unseeded/multi-seed прогонами (`BloomFilterPropertyTest`, `DifferentialOracleTest`).
 > * **`ErrorCode.POISONED`:** рушій переходить у `POISONED` лише при збої flush/compaction після початку коміту `MANIFEST`; помилки прибирання після коміту фіксуються в `StorageMetrics.backgroundCleanupFailures`.
 
 ```java
@@ -382,9 +383,12 @@ public sealed interface InternalRecord permits InternalRecord.Put, InternalRecor
 
 public record RangeTombstone(ByteKey fromKey, ByteKey toKey, long sequenceNumber) {
     public boolean covers(ByteKey targetKey, long targetSequence) {
-        return fromKey.compareTo(targetKey) <= 0 && targetKey.compareTo(toKey) < 0 && sequenceNumber > targetSequence;
+        return containsKey(fromKey, toKey, targetKey) && sequenceNumber > targetSequence;
     }
     public boolean containsKey(ByteKey targetKey) {
+        return containsKey(fromKey, toKey, targetKey);
+    }
+    public static boolean containsKey(ByteKey fromKey, ByteKey toKey, ByteKey targetKey) {
         return fromKey.compareTo(targetKey) <= 0 && targetKey.compareTo(toKey) < 0;
     }
 }
@@ -505,7 +509,8 @@ import java.util.Optional;
 public interface Compactor {  
     // Виконує K-Way Merge переданих таблиць.  
     // Якщо всі таблиці порожні або всі записи знищені Tombstones, повертає Optional.empty().  
-    // retainTombstones = true використовується лише при Recovery. У normal compaction = false!  
+    // retainTombstones визначається через CompactionPlan.retainTombstones() (!includesBaseGeneration):  
+    // false при ущільненні з базовим поколінням, true при minor compaction чи неповному охопленні.  
     Optional<TableMeta> build(long outputId, List<TableHandle> pinnedInputs, boolean retainTombstones)   
             throws StorageException;  
 
